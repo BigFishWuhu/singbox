@@ -1,1256 +1,1008 @@
 #!/usr/bin/env bash
-#
-# singbox.sh - 一键搭建翻墙节点 (sing-box: VLESS+REALITY + Hysteria2, optional AnyTLS/CDN)
-#
-# 适用系统: Debian / Ubuntu (amd64 / arm64 / armv7)
-# 协议    : VLESS + Vision + REALITY (443/tcp, 主线, 抗封锁)
-#           Hysteria2 + Salamander (443/udp, 备线, 高速; 与 REALITY 同端口不冲突)
-#           AnyTLS (可选替代 REALITY, 443/tcp, TLS-in-TLS 填充混淆)
-# 特性    : 自动开启 BBR、systemd 守护、防火墙放行、输出分享链接 + 二维码
-#
-# 用法: bash singbox.sh           # 进入菜单
-#       bash singbox.sh install   # 直接安装
-#       bash singbox.sh info      # 查看节点信息
-#
-
 set -euo pipefail
 
-# ------------------------------------------------------------------ 常量
-SB_BIN="/usr/local/bin/sing-box"
-SB_DIR="/etc/sing-box"
-SB_CONF="${SB_DIR}/config.json"
-SB_INFO="${SB_DIR}/client-info.txt"
-SB_ENV="${SB_DIR}/node.env"
-SB_CERT="${SB_DIR}/cert.pem"
-SB_KEY="${SB_DIR}/key.pem"
-SB_CDN_CERT="${SB_DIR}/cdn_cert.pem"
-SB_CDN_KEY="${SB_DIR}/cdn_key.pem"
-SB_SELF_CERT="${SB_DIR}/self_cert.pem"
-SB_SELF_KEY="${SB_DIR}/self_key.pem"
-SB_SUB_DIR="${SB_DIR}/subscribe"
-SB_SELF_NGINX="/etc/nginx/conf.d/selfsteal.conf"
-SB_SELF_WWW="/var/www/selfsteal"
-SB_SERVICE="/etc/systemd/system/sing-box.service"
+# -----------------------
+# 彩色输出函数
+info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
+warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
+err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
 
-# REALITY 偷用的目标站 (需支持 TLS1.3 + HTTP/2, 大陆可直连; 选就近、非烂大街大牌站)
-# 默认 EU 站, 适配欧洲/荷兰机房; 可用 REALITY_DEST 环境变量覆盖。选站要点见 README。
-REALITY_DEST="${REALITY_DEST:-www.ovhcloud.com}"
-# Hysteria2 自签证书伪装的域名
-HY2_SNI="${HY2_SNI:-www.bing.com}"
-
-# ------------------------------------------------------------------ 颜色输出
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;36m'; NC='\033[0m'
-info()  { echo -e "${GREEN}[✓]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
-error() { echo -e "${RED}[✗]${NC} $*" >&2; }
-title() { echo -e "\n${BLUE}==== $* ====${NC}"; }
-
-# ------------------------------------------------------------------ 前置检查
-require_root() {
-  if [[ "$(id -u)" -ne 0 ]]; then
-    error "请用 root 运行: sudo bash $0"
-    exit 1
-  fi
-}
-
+# -----------------------
+# 检测系统类型
 detect_os() {
-  if [[ ! -f /etc/os-release ]]; then
-    error "无法识别系统 (缺少 /etc/os-release)"; exit 1
-  fi
-  . /etc/os-release
-  case "${ID}" in
-    debian|ubuntu) OS_FAMILY="debian" ;;
-    *) warn "未在 ${PRETTY_NAME} 上测试, 继续尝试 (按 Debian/Ubuntu 流程)" ; OS_FAMILY="debian" ;;
-  esac
-  info "系统: ${PRETTY_NAME:-$ID}"
+    if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        OS_ID="${ID:-}"
+        OS_ID_LIKE="${ID_LIKE:-}"
+    else
+        OS_ID=""
+        OS_ID_LIKE=""
+    fi
+
+    if echo "$OS_ID $OS_ID_LIKE" | grep -qi "alpine"; then
+        OS="alpine"
+    elif echo "$OS_ID $OS_ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
+        OS="debian"
+    elif echo "$OS_ID $OS_ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
+        OS="redhat"
+    else
+        OS="unknown"
+    fi
 }
 
-detect_arch() {
-  case "$(uname -m)" in
-    x86_64|amd64)   SB_ARCH="amd64" ;;
-    aarch64|arm64)  SB_ARCH="arm64" ;;
-    armv7l|armv7)   SB_ARCH="armv7" ;;
-    *) error "不支持的架构: $(uname -m)"; exit 1 ;;
-  esac
-  info "架构: ${SB_ARCH}"
+detect_os
+info "检测到系统: $OS (${OS_ID:-unknown})"
+
+# -----------------------
+# 检查 root 权限
+check_root() {
+    if [ "$(id -u)" != "0" ]; then
+        err "此脚本需要 root 权限"
+        err "请使用: sudo bash -c \"\$(curl -fsSL ...)\" 或切换到 root 用户"
+        exit 1
+    fi
 }
 
-# ------------------------------------------------------------------ 依赖
+check_root
+
+# -----------------------
+# 安装依赖
 install_deps() {
-  title "安装依赖"
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y >/dev/null 2>&1 || true
-  apt-get install -y curl openssl tar jq qrencode ca-certificates >/dev/null 2>&1
-  info "依赖安装完成"
+    info "安装系统依赖..."
+    
+    case "$OS" in
+        alpine)
+            apk update || { err "apk update 失败"; exit 1; }
+            apk add --no-cache bash curl ca-certificates openssl openrc jq || {
+                err "依赖安装失败"
+                exit 1
+            }
+            ;;
+        debian)
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y || { err "apt update 失败"; exit 1; }
+            apt-get install -y curl ca-certificates openssl jq || {
+                err "依赖安装失败"
+                exit 1
+            }
+            ;;
+        redhat)
+            yum install -y curl ca-certificates openssl jq || {
+                err "依赖安装失败"
+                exit 1
+            }
+            ;;
+        *)
+            warn "未识别的系统类型,尝试继续..."
+            ;;
+    esac
+    
+    info "依赖安装完成"
 }
 
-# ------------------------------------------------------------------ 时间同步
-ensure_time_sync() {
-  title "检查 NTP 时间同步"
-  if ! command -v timedatectl >/dev/null 2>&1; then
-    warn "未找到 timedatectl, 请确认 VPS 时间准确 (REALITY 对时间偏差较敏感)"
-    return 0
-  fi
+install_deps
 
-  timedatectl set-ntp true >/dev/null 2>&1 || true
-  sleep 1
-
-  local synced
-  synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo no)"
-  if [[ "${synced}" == "yes" ]]; then
-    info "NTP 已同步"
-  else
-    warn "NTP 尚未显示同步完成, 请稍后用 timedatectl status 确认系统时间"
-  fi
+# -----------------------
+# 工具函数
+# 生成随机端口
+rand_port() {
+    local port
+    port=$(shuf -i 10000-60000 -n 1 2>/dev/null) || port=$((RANDOM % 50001 + 10000))
+    echo "$port"
 }
 
-# ------------------------------------------------------------------ BBR 加速
-enable_bbr() {
-  title "开启 BBR 网络加速"
-  cat > /etc/sysctl.d/99-singbox-bbr.conf <<'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_fastopen = 3
-net.core.rmem_max = 26214400
-net.core.wmem_max = 26214400
+# 生成随机密码
+rand_pass() {
+    local pass
+    pass=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r') || pass=$(head -c 16 /dev/urandom | base64 2>/dev/null | tr -d '\n\r')
+    echo "$pass"
+}
+
+# 生成UUID
+rand_uuid() {
+    local uuid
+    if [ -f /proc/sys/kernel/random/uuid ]; then
+        uuid=$(cat /proc/sys/kernel/random/uuid)
+    else
+        uuid=$(openssl rand -hex 16 | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1\2\3\4-\5\6-\7\8-\9\10-\11\12\13\14\15\16/')
+    fi
+    echo "$uuid"
+}
+
+is_valid_port() {
+    local port="${1:-}"
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
+is_valid_host() {
+    local host="${1:-}"
+    [ -z "$host" ] && return 0
+    [[ "$host" =~ ^[A-Za-z0-9._:-]+$ ]]
+}
+
+# -----------------------
+# 配置节点名称后缀
+echo "请输入节点名称(留空则默认议名):"
+read -r user_name
+if [[ -n "$user_name" ]]; then
+    suffix="-${user_name}"
+    echo "$suffix" > /root/node_names.txt
+else
+    suffix=""
+fi
+
+# -----------------------
+# 固定部署协议
+ENABLE_REALITY=true
+
+mkdir -p /etc/sing-box
+cat > /etc/sing-box/.protocols <<EOF
+ENABLE_REALITY=true
 EOF
-  sysctl --system >/dev/null 2>&1 || true
-  local cc
-  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
-  if [[ "$cc" == "bbr" ]]; then
-    info "BBR 已启用"
-  else
-    warn "BBR 当前为: ${cc} (内核可能不支持, 不影响使用)"
-  fi
+
+info "固定部署协议: VLESS Reality"
+export ENABLE_REALITY
+
+# -----------------------
+# 在获取公网 IP 之前，询问连接ip和sni配置
+echo ""
+echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
+read -r CUSTOM_IP
+CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
+if ! is_valid_host "$CUSTOM_IP"; then
+    err "连接 IP / 域名格式非法: $CUSTOM_IP"
+    exit 1
+fi
+
+REALITY_SNI=""
+echo ""
+echo "请输入 Reality 的 SNI(留空默认 addons.mozilla.org):"
+read -r REALITY_SNI
+REALITY_SNI="$(echo "${REALITY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
+
+# 将用户选择写入缓存
+mkdir -p /etc/sing-box
+echo "CUSTOM_IP=$CUSTOM_IP" > /etc/sing-box/.config_cache.tmp || true
+echo "REALITY_SNI=$REALITY_SNI" >> /etc/sing-box/.config_cache.tmp || true
+if [ -f /etc/sing-box/.config_cache ]; then
+    awk 'FNR==NR{a[$1]=1;next} {split($0,k,"="); if(!(k[1] in a)) print $0}' /etc/sing-box/.config_cache.tmp /etc/sing-box/.config_cache >> /etc/sing-box/.config_cache.tmp2 || true
+    mv /etc/sing-box/.config_cache.tmp2 /etc/sing-box/.config_cache.tmp || true
+fi
+mv /etc/sing-box/.config_cache.tmp /etc/sing-box/.config_cache || true
+
+# -----------------------
+# 生成随机端口
+rand_port() {
+    shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50001 + 10000))
 }
 
-# ------------------------------------------------------------------ 安装 sing-box
+# 生成UUID
+rand_uuid() {
+    cat /proc/sys/kernel/random/uuid
+}
+
+# -----------------------
+# 配置端口
+get_config() {
+    info "开始配置端口和密码..."
+
+    info "=== 配置 VLESS Reality ==="
+    if [ -n "${SINGBOX_PORT_REALITY:-}" ]; then
+        PORT_REALITY="$SINGBOX_PORT_REALITY"
+    else
+        read -p "请输入 VLESS Reality 端口(留空则随机 10000-60000): " USER_PORT_REALITY
+        PORT_REALITY="${USER_PORT_REALITY:-$(rand_port)}"
+    fi
+    is_valid_port "$PORT_REALITY" || { err "VLESS Reality 端口非法: $PORT_REALITY"; exit 1; }
+    UUID=$(rand_uuid)
+    info "VLESS Reality 端口: $PORT_REALITY"
+    info "VLESS Reality UUID 已自动生成"
+
+    info "配置完成，继续安装..."
+}
+
+get_config
+
+# -----------------------
+# 安装 sing-box
 install_singbox() {
-  title "下载安装 sing-box"
-  local tag ver url tmp
-  tag="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name')"
-  if [[ -z "${tag}" || "${tag}" == "null" ]]; then
-    error "获取 sing-box 最新版本失败 (GitHub API 受限?)"; exit 1
-  fi
-  ver="${tag#v}"
-  url="https://github.com/SagerNet/sing-box/releases/download/${tag}/sing-box-${ver}-linux-${SB_ARCH}.tar.gz"
-  tmp="$(mktemp -d)"
-  info "版本: ${tag}"
-  if ! curl -fL --retry 3 -o "${tmp}/sb.tar.gz" "${url}"; then
-    error "下载失败: ${url}"; rm -rf "${tmp}"; exit 1
-  fi
-  tar -xzf "${tmp}/sb.tar.gz" -C "${tmp}"
-  install -m 755 "${tmp}/sing-box-${ver}-linux-${SB_ARCH}/sing-box" "${SB_BIN}"
-  rm -rf "${tmp}"
-  local vline; vline="$(${SB_BIN} version 2>/dev/null || true)"
-  info "已安装: $(echo "${vline}" | head -n1)"
+    info "开始安装 sing-box..."
+
+    if command -v sing-box >/dev/null 2>&1; then
+        CURRENT_VERSION=$(sing-box version 2>/dev/null | head -1 || echo "unknown")
+        warn "检测到已安装 sing-box: $CURRENT_VERSION"
+        read -p "是否重新安装?(y/N): " REINSTALL
+        if [[ ! "$REINSTALL" =~ ^[Yy]$ ]]; then
+            info "跳过 sing-box 安装"
+            return 0
+        fi
+    fi
+
+    case "$OS" in
+        alpine)
+            info "使用 Edge 仓库安装 sing-box"
+            apk update || { err "apk update 失败"; exit 1; }
+            apk add --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || {
+                err "sing-box 安装失败"
+                exit 1
+            }
+            ;;
+        debian|redhat)
+            bash <(curl -fsSL https://sing-box.app/install.sh) || {
+                err "sing-box 安装失败"
+                exit 1
+            }
+            ;;
+        *)
+            err "未支持的系统,无法安装 sing-box"
+            exit 1
+            ;;
+    esac
+
+    if ! command -v sing-box >/dev/null 2>&1; then
+        err "sing-box 安装后未找到可执行文件"
+        exit 1
+    fi
+
+    INSTALLED_VERSION=$(sing-box version 2>/dev/null | head -1 || echo "unknown")
+    info "sing-box 安装成功: $INSTALLED_VERSION"
 }
 
-# ------------------------------------------------------------------ 生成参数
-gen_params() {
-  title "生成节点参数"
-  mkdir -p "${SB_DIR}"
+install_singbox
 
-  UUID="$(${SB_BIN} generate uuid)"
-  # REALITY 公私钥
-  local kp
-  kp="$(${SB_BIN} generate reality-keypair)"
-  REALITY_PRIVATE="$(echo "${kp}" | awk '/PrivateKey/ {print $2}')"
-  REALITY_PUBLIC="$(echo "${kp}" | awk '/PublicKey/ {print $2}')"
-  SHORT_ID="$(openssl rand -hex 8)"
-  HY2_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9')"
-  HY2_PASS="${HY2_PASS:0:20}"
-  HY2_OBFS_PASS="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9')"
-  HY2_OBFS_PASS="${HY2_OBFS_PASS:0:24}"
-  ANYTLS_PASS="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9')"
-  ANYTLS_PASS="${ANYTLS_PASS:0:24}"
-
-  # 端口: REALITY 与 AnyTLS 二选一占用 443/tcp; Hysteria2 默认 443/udp
-  # (UDP 与 REALITY 的 TCP 不冲突, 且真实 HTTP/3 也走 443/udp, 比随机高位端口更隐蔽)
-  REALITY_PORT="${REALITY_PORT:-443}"
-  HY2_PORT="${HY2_PORT:-443}"
-  ANYTLS_ENABLED="${ANYTLS_ENABLED:-0}"
-  ANYTLS_PORT="${ANYTLS_PORT:-${REALITY_PORT}}"
-
-  # 服务器公网 IP
-  SERVER_IP="$(curl -fsSL4 https://api.ipify.org 2>/dev/null || curl -fsSL https://ifconfig.me 2>/dev/null || echo '你的服务器IP')"
-
-  # CDN 默认关闭, 由 do_add_cdn 开启
-  CDN_ENABLED="${CDN_ENABLED:-0}"
-  CDN_DOMAIN="${CDN_DOMAIN:-}"
-  CDN_PATH="${CDN_PATH:-}"
-  CDN_PORT="${CDN_PORT:-8443}"
-
-  # 偷自己 (steal-yourself) 默认关闭, 由 do_selfsteal 开启
-  # SELFSTEAL_PORT 为本机 nginx 回环监听端口, 须与 CDN_PORT(8443) 不同
-  SELFSTEAL_ENABLED="${SELFSTEAL_ENABLED:-0}"
-  SELFSTEAL_DOMAIN="${SELFSTEAL_DOMAIN:-}"
-  SELFSTEAL_PORT="${SELFSTEAL_PORT:-8553}"
-
-  save_env
-  info "参数已生成 (UUID / REALITY 密钥对 / Hysteria2 密码)"
+# -----------------------
+# 生成 Reality 密钥对（必须在 sing-box 安装之后）
+generate_reality_keys() {
+    info "生成 Reality 密钥对..."
+    
+    if ! command -v sing-box >/dev/null 2>&1; then
+        err "sing-box 未安装，无法生成 Reality 密钥"
+        exit 1
+    fi
+    
+    REALITY_KEYS=$(sing-box generate reality-keypair 2>&1) || {
+        err "生成 Reality 密钥失败"
+        exit 1
+    }
+    
+    REALITY_PK=$(echo "$REALITY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r')
+    REALITY_PUB=$(echo "$REALITY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r')
+    REALITY_SID=$(sing-box generate rand 8 --hex 2>&1) || {
+        err "生成 Reality ShortID 失败"
+        exit 1
+    }
+    
+    if [ -z "$REALITY_PK" ] || [ -z "$REALITY_PUB" ] || [ -z "$REALITY_SID" ]; then
+        err "Reality 密钥生成结果为空"
+        exit 1
+    fi
+    
+    mkdir -p /etc/sing-box
+    echo -n "$REALITY_PUB" > /etc/sing-box/.reality_pub
+    echo -n "$REALITY_SID" > /etc/sing-box/.reality_sid
+    
+    info "Reality 密钥已生成"
 }
 
-# 持久化全部参数, 便于查看 / CDN / 卸载
-save_env() {
-  mkdir -p "${SB_DIR}"
-  cat > "${SB_ENV}" <<EOF
-UUID="${UUID}"
-REALITY_PRIVATE="${REALITY_PRIVATE}"
-REALITY_PUBLIC="${REALITY_PUBLIC}"
-SHORT_ID="${SHORT_ID}"
-HY2_PASS="${HY2_PASS}"
-HY2_OBFS_PASS="${HY2_OBFS_PASS}"
-ANYTLS_PASS="${ANYTLS_PASS}"
-REALITY_PORT="${REALITY_PORT}"
-HY2_PORT="${HY2_PORT}"
-ANYTLS_PORT="${ANYTLS_PORT:-${REALITY_PORT}}"
-REALITY_DEST="${REALITY_DEST}"
-HY2_SNI="${HY2_SNI}"
-SERVER_IP="${SERVER_IP}"
-CDN_ENABLED="${CDN_ENABLED:-0}"
-CDN_DOMAIN="${CDN_DOMAIN:-}"
-CDN_PATH="${CDN_PATH:-}"
-CDN_PORT="${CDN_PORT:-8443}"
-ANYTLS_ENABLED="${ANYTLS_ENABLED:-0}"
-SELFSTEAL_ENABLED="${SELFSTEAL_ENABLED:-0}"
-SELFSTEAL_DOMAIN="${SELFSTEAL_DOMAIN:-}"
-SELFSTEAL_PORT="${SELFSTEAL_PORT:-8553}"
-EOF
-}
+generate_reality_keys
 
-# ------------------------------------------------------------------ 自签证书 (Hysteria2)
-gen_cert() {
-  openssl ecparam -genkey -name prime256v1 -out "${SB_KEY}" >/dev/null 2>&1
-  openssl req -new -x509 -days 36500 -key "${SB_KEY}" -out "${SB_CERT}" \
-    -subj "/CN=${HY2_SNI}" >/dev/null 2>&1
-  chmod 600 "${SB_KEY}"
-  info "Hysteria2 自签证书已生成 (CN=${HY2_SNI})"
-}
+# -----------------------
+CONFIG_PATH="/etc/sing-box/config.json"
 
-# 自签证书 (CDN origin, Cloudflare Full 模式不校验 origin 证书)
-gen_cdn_cert() {
-  openssl ecparam -genkey -name prime256v1 -out "${SB_CDN_KEY}" >/dev/null 2>&1
-  openssl req -new -x509 -days 36500 -key "${SB_CDN_KEY}" -out "${SB_CDN_CERT}" \
-    -subj "/CN=${CDN_DOMAIN}" >/dev/null 2>&1
-  chmod 600 "${SB_CDN_KEY}"
-  info "CDN origin 自签证书已生成 (CN=${CDN_DOMAIN})"
-}
+create_config() {
+    info "生成配置文件: $CONFIG_PATH"
 
-# ------------------------------------------------------------------ 写配置
-write_config() {
-  title "写入 sing-box 配置"
+    mkdir -p "$(dirname "$CONFIG_PATH")"
 
-  local reality_in hy2_in anytls_in cdn_in inbounds
-  # REALITY 握手目标: 默认偷别人(REALITY_DEST:443); 偷自己时指向本机 nginx(127.0.0.1:SELFSTEAL_PORT)
-  local r_sni r_hs_server r_hs_port
-  if [[ "${SELFSTEAL_ENABLED:-0}" == "1" && -n "${SELFSTEAL_DOMAIN:-}" ]]; then
-    r_sni="${SELFSTEAL_DOMAIN}"
-    r_hs_server="127.0.0.1"
-    r_hs_port="${SELFSTEAL_PORT}"
-  else
-    r_sni="${REALITY_DEST}"
-    r_hs_server="${REALITY_DEST}"
-    r_hs_port="443"
-  fi
-  reality_in="$(cat <<EOF
+    local TEMP_INBOUNDS="/tmp/singbox_inbounds_$.json"
+    > "$TEMP_INBOUNDS"
+    cat >> "$TEMP_INBOUNDS" <<'INBOUND_REALITY'
     {
       "type": "vless",
-      "tag": "vless-reality",
+      "tag": "vless-in",
       "listen": "::",
-      "listen_port": ${REALITY_PORT},
+      "listen_port": PORT_REALITY_PLACEHOLDER,
       "users": [
-        { "uuid": "${UUID}", "flow": "xtls-rprx-vision" }
+        {
+          "uuid": "UUID_REALITY_PLACEHOLDER",
+          "flow": "xtls-rprx-vision"
+        }
       ],
       "tls": {
         "enabled": true,
-        "server_name": "${r_sni}",
+        "server_name": "REALITY_SNI_PLACEHOLDER",
         "reality": {
           "enabled": true,
-          "handshake": { "server": "${r_hs_server}", "server_port": ${r_hs_port} },
-          "private_key": "${REALITY_PRIVATE}",
-          "short_id": ["${SHORT_ID}"]
+          "handshake": {
+            "server": "REALITY_SNI_PLACEHOLDER",
+            "server_port": 443
+          },
+          "private_key": "REALITY_PK_PLACEHOLDER",
+          "short_id": ["REALITY_SID_PLACEHOLDER"]
         }
       }
     }
-EOF
-)"
+INBOUND_REALITY
+    sed -i "s|PORT_REALITY_PLACEHOLDER|$PORT_REALITY|g" "$TEMP_INBOUNDS"
+    sed -i "s|UUID_REALITY_PLACEHOLDER|$UUID|g" "$TEMP_INBOUNDS"
+    sed -i "s|REALITY_PK_PLACEHOLDER|$REALITY_PK|g" "$TEMP_INBOUNDS"
+    sed -i "s|REALITY_SID_PLACEHOLDER|$REALITY_SID|g" "$TEMP_INBOUNDS"
+    sed -i "s|REALITY_SNI_PLACEHOLDER|$REALITY_SNI|g" "$TEMP_INBOUNDS"
 
-  hy2_in="$(cat <<EOF
-    {
-      "type": "hysteria2",
-      "tag": "hy2",
-      "listen": "::",
-      "listen_port": ${HY2_PORT},
-      "obfs": {
-        "type": "salamander",
-        "password": "${HY2_OBFS_PASS}"
-      },
-      "users": [
-        { "password": "${HY2_PASS}" }
-      ],
-      "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "${SB_CERT}",
-        "key_path": "${SB_KEY}"
-      }
-    }
-EOF
-)"
-
-  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-    anytls_in="$(cat <<EOF
-    {
-      "type": "anytls",
-      "tag": "anytls",
-      "listen": "::",
-      "listen_port": ${ANYTLS_PORT},
-      "users": [
-        { "name": "bwg", "password": "${ANYTLS_PASS}" }
-      ],
-      "padding_scheme": [
-        "stop=8",
-        "0=30-30",
-        "1=100-400",
-        "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
-        "3=9-9,500-1000",
-        "4=500-1000",
-        "5=500-1000",
-        "6=500-1000",
-        "7=500-1000"
-      ],
-      "tls": {
-        "enabled": true,
-        "alpn": ["h2", "http/1.1"],
-        "certificate_path": "${SB_CERT}",
-        "key_path": "${SB_KEY}"
-      }
-    }
-EOF
-)"
-  fi
-
-  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-    inbounds="${anytls_in},
-${hy2_in}"
-  else
-    inbounds="${reality_in},
-${hy2_in}"
-  fi
-
-  if [[ "${CDN_ENABLED:-0}" == "1" ]]; then
-    cdn_in="$(cat <<EOF
-    {
-      "type": "vless",
-      "tag": "vless-ws-cdn",
-      "listen": "::",
-      "listen_port": ${CDN_PORT},
-      "users": [
-        { "uuid": "${UUID}" }
-      ],
-      "tls": {
-        "enabled": true,
-        "server_name": "${CDN_DOMAIN}",
-        "certificate_path": "${SB_CDN_CERT}",
-        "key_path": "${SB_CDN_KEY}"
-      },
-      "transport": {
-        "type": "ws",
-        "path": "${CDN_PATH}"
-      }
-    }
-EOF
-)"
-    inbounds="${inbounds},
-${cdn_in}"
-  fi
-
-  cat > "${SB_CONF}" <<EOF
+    # 生成最终配置
+    cat > "$CONFIG_PATH" <<'CONFIG_HEAD'
 {
-  "log": { "level": "warn", "timestamp": true },
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "ntp": {
+    "enabled": true,
+    "server": "time.apple.com",
+    "server_port": 123,
+    "interval": "30m"
+  },
   "inbounds": [
-${inbounds}
+CONFIG_HEAD
+    
+    cat "$TEMP_INBOUNDS" >> "$CONFIG_PATH"
+    
+    cat >> "$CONFIG_PATH" <<'CONFIG_TAIL'
   ],
   "outbounds": [
-    { "type": "direct", "tag": "direct" }
+    {
+      "type": "direct",
+      "tag": "direct-out"
+    }
   ]
 }
-EOF
-  if ! "${SB_BIN}" check -c "${SB_CONF}"; then
-    error "配置校验失败"; exit 1
-  fi
-  info "配置校验通过"
+CONFIG_TAIL
+
+    rm -f "$TEMP_INBOUNDS"
+
+    sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1 \
+       && info "配置文件验证通过" \
+       || warn "配置文件验证失败,但继续执行"
+
+    # 保存配置缓存（追加/覆盖）
+    cat > /etc/sing-box/.config_cache <<CACHEEOF
+ENABLE_REALITY=$ENABLE_REALITY
+CACHEEOF
+
+    $ENABLE_REALITY && cat >> /etc/sing-box/.config_cache <<CACHEEOF
+REALITY_PORT=$PORT_REALITY
+REALITY_UUID=$UUID
+REALITY_PK=$REALITY_PK
+REALITY_SID=$REALITY_SID
+REALITY_PUB=$REALITY_PUB
+REALITY_SNI=$REALITY_SNI
+CACHEEOF
+
+    # 全局写入 CUSTOM_IP（哪怕为空也写）
+    echo "CUSTOM_IP=$CUSTOM_IP" >> /etc/sing-box/.config_cache
+    chmod 600 "$CONFIG_PATH" /etc/sing-box/.config_cache /etc/sing-box/.protocols 2>/dev/null || true
+    [ -f /etc/sing-box/.reality_pub ] && chmod 600 /etc/sing-box/.reality_pub 2>/dev/null || true
+    [ -f /etc/sing-box/.reality_sid ] && chmod 600 /etc/sing-box/.reality_sid 2>/dev/null || true
+
+    info "配置缓存已保存到 /etc/sing-box/.config_cache"
 }
 
-# ------------------------------------------------------------------ systemd
+# 调用配置生成
+create_config
+
+info "配置生成完成，准备设置服务..."
+
+# -----------------------
+# 设置服务
 setup_service() {
-  title "注册 systemd 服务"
-  cat > "${SB_SERVICE}" <<EOF
+    info "配置系统服务..."
+    
+    if [ "$OS" = "alpine" ]; then
+        SERVICE_PATH="/etc/init.d/sing-box"
+        
+        cat > "$SERVICE_PATH" <<'OPENRC'
+#!/sbin/openrc-run
+
+name="sing-box"
+description="Sing-box Proxy Server"
+command="/usr/bin/sing-box"
+command_args="run -c /etc/sing-box/config.json"
+pidfile="/run/${RC_SVCNAME}.pid"
+command_background="yes"
+output_log="/var/log/sing-box.log"
+error_log="/var/log/sing-box.err"
+# 自动拉起（程序崩溃、OOM、被 kill 后自动恢复）
+supervisor=supervise-daemon
+supervise_daemon_args="--respawn-max 0 --respawn-delay 5"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    checkpath --directory --mode 0755 /var/log
+    checkpath --directory --mode 0755 /run
+}
+OPENRC
+        
+        chmod +x "$SERVICE_PATH"
+        rc-update add sing-box default >/dev/null 2>&1 || warn "添加开机自启失败"
+        rc-service sing-box restart || {
+            err "服务启动失败"
+            tail -20 /var/log/sing-box.err 2>/dev/null || tail -20 /var/log/sing-box.log 2>/dev/null || true
+            exit 1
+        }
+        
+        sleep 2
+        if rc-service sing-box status >/dev/null 2>&1; then
+            info "✅ OpenRC 服务已启动"
+        else
+            err "服务状态异常"
+            exit 1
+        fi
+        
+    else
+        SERVICE_PATH="/etc/systemd/system/sing-box.service"
+        
+        cat > "$SERVICE_PATH" <<'SYSTEMD'
 [Unit]
-Description=sing-box service
+Description=Sing-box Proxy Server
 Documentation=https://sing-box.sagernet.org
 After=network.target nss-lookup.target
+Wants=network.target
 
 [Service]
-ExecStart=${SB_BIN} run -c ${SB_CONF}
+Type=simple
+User=root
+WorkingDirectory=/etc/sing-box
+ExecStart=/usr/bin/sing-box run -c /etc/sing-box/config.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=10
-LimitNOFILE=infinity
+RestartSec=10s
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable sing-box >/dev/null 2>&1
-  systemctl restart sing-box
-  sleep 1
-  if systemctl is-active --quiet sing-box; then
-    info "sing-box 已启动并设为开机自启"
-  else
-    error "sing-box 启动失败, 查看: journalctl -u sing-box -e"
-    exit 1
-  fi
+SYSTEMD
+        
+        systemctl daemon-reload
+        systemctl enable sing-box >/dev/null 2>&1
+        systemctl restart sing-box || {
+            err "服务启动失败"
+            journalctl -u sing-box -n 30 --no-pager
+            exit 1
+        }
+        
+        sleep 2
+        if systemctl is-active sing-box >/dev/null 2>&1; then
+            info "✅ Systemd 服务已启动"
+        else
+            err "服务状态异常"
+            exit 1
+        fi
+    fi
+    
+    info "服务配置完成: $SERVICE_PATH"
 }
 
-# ------------------------------------------------------------------ 防火墙
-open_firewall() {
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-      ufw allow "${ANYTLS_PORT}"/tcp >/dev/null 2>&1 || true
-      info "ufw 已放行 ${ANYTLS_PORT}/tcp (AnyTLS)"
+setup_service
+
+# -----------------------
+# 获取公网 IP
+get_public_ip() {
+    local ip=""
+    for url in \
+        "https://api.ipify.org" \
+        "https://ipinfo.io/ip" \
+        "https://ifconfig.me" \
+        "https://icanhazip.com" \
+        "https://ipecho.net/plain"; do
+        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
+        if [ -n "$ip" ] && [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 如果用户提供了 CUSTOM_IP，则优先使用；否则自动检测出口 IP
+if [ -n "${CUSTOM_IP:-}" ]; then
+    PUB_IP="$CUSTOM_IP"
+    info "使用用户提供的连接IP或ddns域名 : $PUB_IP"
+else
+    PUB_IP=$(get_public_ip || echo "YOUR_SERVER_IP")
+    if [ "$PUB_IP" = "YOUR_SERVER_IP" ]; then
+        warn "无法获取公网 IP,请手动替换"
     else
-      ufw allow "${REALITY_PORT}"/tcp >/dev/null 2>&1 || true
-      info "ufw 已放行 ${REALITY_PORT}/tcp (REALITY)"
+        info "检测到公网 IP: $PUB_IP"
     fi
-    ufw allow "${HY2_PORT}"/udp >/dev/null 2>&1 || true
-    info "ufw 已放行 ${HY2_PORT}/udp (Hysteria2)"
-    if [[ "${CDN_ENABLED:-0}" == "1" ]]; then
-      open_cloudflare_origin_firewall
-    fi
-  fi
+fi
+
+# -----------------------
+# 生成链接
+generate_uris() {
+    local host="$PUB_IP"
+
+    echo "=== VLESS Reality ==="
+    echo "vless://${UUID}@${host}:${PORT_REALITY}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${suffix}"
+    echo ""
 }
 
-open_cloudflare_origin_firewall() {
-  local cf4 cf6 cidr ok=0
-  cf4="$(curl -fsSL https://www.cloudflare.com/ips-v4 2>/dev/null || true)"
-  cf6="$(curl -fsSL https://www.cloudflare.com/ips-v6 2>/dev/null || true)"
+generate_clash_config() {
+    local clash_file="/etc/sing-box/clash-meta.yaml"
+    local node_suffix="${suffix:-}"
 
-  if [[ -z "${cf4}${cf6}" ]]; then
-    warn "获取 Cloudflare IP 段失败, 未开放 ${CDN_PORT}/tcp; 请稍后重试或手动配置回源白名单"
-    return 0
-  fi
-
-  # 移除旧的全网放行规则，改为仅允许 Cloudflare 回源。
-  ufw --force delete allow "${CDN_PORT}"/tcp >/dev/null 2>&1 || true
-
-  while IFS= read -r cidr; do
-    [[ -z "${cidr}" ]] && continue
-    ufw allow proto tcp from "${cidr}" to any port "${CDN_PORT}" >/dev/null 2>&1 || true
-    ok=1
-  done <<< "${cf4}"
-
-  while IFS= read -r cidr; do
-    [[ -z "${cidr}" ]] && continue
-    ufw allow proto tcp from "${cidr}" to any port "${CDN_PORT}" >/dev/null 2>&1 || true
-    ok=1
-  done <<< "${cf6}"
-
-  if [[ "${ok}" == "1" ]]; then
-    info "ufw 已将 ${CDN_PORT}/tcp 限定为 Cloudflare 回源 IP 白名单"
-  fi
-}
-
-print_ufw_hint() {
-  echo
-  title "可选: 开启 UFW 防火墙"
-  echo "脚本不会自动启用 ufw, 避免误锁 SSH。建议你确认 SSH 端口后手动执行:"
-  echo
-  echo "  apt-get update && apt-get install -y ufw"
-  echo "  ufw allow OpenSSH"
-  echo "  # 如果 SSH 不是 22 端口, 改用: ufw allow <你的SSH端口>/tcp"
-  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-    echo "  ufw allow ${ANYTLS_PORT}/tcp   # AnyTLS"
-  else
-    echo "  ufw allow ${REALITY_PORT}/tcp   # REALITY"
-  fi
-  echo "  ufw allow ${HY2_PORT}/udp   # Hysteria2"
-  if [[ "${CDN_ENABLED:-0}" == "1" ]]; then
-    echo "  # CDN origin ${CDN_PORT}/tcp 建议只允许 Cloudflare IP 段, 可先运行: bash $0 cdn"
-  fi
-  echo "  ufw default deny incoming"
-  echo "  ufw default allow outgoing"
-  echo "  ufw enable"
-  echo "  ufw status verbose"
-}
-
-# ------------------------------------------------------------------ 输出链接
-build_links() {
-  local name="${1:-Node}"
-  # 偷自己时, REALITY 的 SNI 必须是自己的域名; 地址仍用 IP 以求稳健 (客户端连 IP:443 + SNI=域名)
-  local r_sni="${REALITY_DEST}"
-  if [[ "${SELFSTEAL_ENABLED:-0}" == "1" && -n "${SELFSTEAL_DOMAIN:-}" ]]; then
-    r_sni="${SELFSTEAL_DOMAIN}"
-  fi
-  VLESS_LINK="vless://${UUID}@${SERVER_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${r_sni}&fp=chrome&pbk=${REALITY_PUBLIC}&sid=${SHORT_ID}&type=tcp#${name}-REALITY"
-  HY2_LINK="hysteria2://${HY2_PASS}@${SERVER_IP}:${HY2_PORT}?insecure=1&sni=${HY2_SNI}&obfs=salamander&obfs-password=${HY2_OBFS_PASS}#${name}-HY2"
-  CDN_LINK=""
-  if [[ "${CDN_ENABLED:-0}" == "1" && -n "${CDN_DOMAIN:-}" ]]; then
-    local encpath="${CDN_PATH//\//%2F}"
-    CDN_LINK="vless://${UUID}@${CDN_DOMAIN}:443?encryption=none&security=tls&sni=${CDN_DOMAIN}&fp=chrome&type=ws&host=${CDN_DOMAIN}&path=${encpath}#${name}-CDN"
-  fi
-}
-
-print_info() {
-  build_links "BWG"
-  {
-    echo "================= 节点信息 ================="
-    echo
-    if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-      echo "【1】AnyTLS  (TCP 主线, 替代 REALITY)"
-      echo "  地址 Address : ${SERVER_IP}"
-      echo "  端口 Port    : ${ANYTLS_PORT}"
-      echo "  密码 Password: ${ANYTLS_PASS}"
-      echo "  SNI          : ${HY2_SNI}"
-      echo "  跳过证书验证 : 是 (insecure / skip-cert-verify)"
-      echo "  导入方式     : 使用 clash.yaml 或 singbox-client.json (AnyTLS 暂无通用分享链接)"
-    else
-      echo "【1】VLESS + REALITY  (主线, TCP, 最稳, 抗封锁)"
-      echo "  地址 Address : ${SERVER_IP}"
-      echo "  端口 Port    : ${REALITY_PORT}"
-      echo "  UUID         : ${UUID}"
-      echo "  Flow         : xtls-rprx-vision"
-      if [[ "${SELFSTEAL_ENABLED:-0}" == "1" && -n "${SELFSTEAL_DOMAIN:-}" ]]; then
-        echo "  REALITY 模式 : 偷自己 (dest=本机 nginx, SNI=${SELFSTEAL_DOMAIN})"
-        echo "  SNI/域名     : ${SELFSTEAL_DOMAIN}"
-      else
-        echo "  REALITY 模式 : 偷别人 (dest=${REALITY_DEST})"
-        echo "  SNI/伪装域名 : ${REALITY_DEST}"
-      fi
-      echo "  PublicKey    : ${REALITY_PUBLIC}"
-      echo "  ShortId      : ${SHORT_ID}"
-      echo "  指纹 fp      : chrome"
-      echo "  分享链接     : ${VLESS_LINK}"
-    fi
-    echo
-    echo "【2】Hysteria2 + Salamander  (备线, UDP, 晚高峰高速)"
-    echo "  地址 Address : ${SERVER_IP}"
-    echo "  端口 Port    : ${HY2_PORT}"
-    echo "  密码 Password: ${HY2_PASS}"
-    echo "  OBFS         : salamander"
-    echo "  OBFS 密码    : ${HY2_OBFS_PASS}"
-    echo "  SNI          : ${HY2_SNI}"
-    echo "  跳过证书验证 : 是 (insecure / allowInsecure)"
-    echo "  分享链接     : ${HY2_LINK}"
-    echo
-    if [[ -n "${CDN_LINK}" ]]; then
-      echo "【3】VLESS + WS + TLS (Cloudflare CDN, 隐藏真实 IP)"
-      echo "  域名 Domain  : ${CDN_DOMAIN}  (需橙云代理)"
-      echo "  端口 Port    : 443  (连 CF 边缘, origin 实际 ${CDN_PORT})"
-      echo "  UUID         : ${UUID}"
-      echo "  传输 Network : ws"
-      echo "  路径 Path    : ${CDN_PATH}"
-      echo "  Host/SNI     : ${CDN_DOMAIN}"
-      echo "  分享链接     : ${CDN_LINK}"
-      echo
-    fi
-    echo "============================================"
-  } | tee "${SB_INFO}"
-
-  if command -v qrencode >/dev/null 2>&1; then
-    echo
-    if [[ "${ANYTLS_ENABLED:-0}" != "1" ]]; then
-      echo -e "${YELLOW}[VLESS-REALITY 二维码]${NC}"
-      qrencode -t ANSIUTF8 "${VLESS_LINK}"
-    fi
-    echo -e "${YELLOW}[Hysteria2 二维码]${NC}"
-    qrencode -t ANSIUTF8 "${HY2_LINK}"
-    if [[ -n "${CDN_LINK}" ]]; then
-      echo -e "${YELLOW}[CDN 二维码]${NC}"
-      qrencode -t ANSIUTF8 "${CDN_LINK}"
-    fi
-  fi
-  echo
-  info "信息已保存到: ${SB_INFO}"
-  gen_subscriptions
-}
-
-# ------------------------------------------------------------------ 订阅文件
-gen_subscriptions() {
-  build_links "BWG"
-  mkdir -p "${SB_SUB_DIR}"
-
-  # 1) 通用 base64 订阅 (v2rayN / NekoBox 可作为订阅内容/链接导入)
-  local links="${HY2_LINK}"
-  if [[ "${ANYTLS_ENABLED:-0}" != "1" ]]; then
-    links="${VLESS_LINK}
-${links}"
-  fi
-  [[ -n "${CDN_LINK}" ]] && links="${links}
-${CDN_LINK}"
-  printf '%s\n' "${links}" | base64 -w0 > "${SB_SUB_DIR}/base64.txt" 2>/dev/null || \
-    printf '%s\n' "${links}" | base64 | tr -d '\n' > "${SB_SUB_DIR}/base64.txt"
-
-  # 2) Clash.Meta / mihomo 配置
-  gen_clash_yaml > "${SB_SUB_DIR}/clash.yaml"
-
-  # 3) sing-box 客户端配置
-  gen_singbox_client > "${SB_SUB_DIR}/singbox-client.json"
-
-  info "订阅文件已生成于: ${SB_SUB_DIR}/"
-  echo "    - base64.txt          (v2rayN/NekoBox 订阅内容)"
-  echo "    - clash.yaml          (Clash.Meta / mihomo / Clash Verge)"
-  echo "    - singbox-client.json (sing-box 客户端)"
-  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-    echo "    注: AnyTLS 暂无通用分享链接, 已写入 clash.yaml 与 singbox-client.json"
-  fi
-}
-
-gen_clash_yaml() {
-  local proxies names r_sni="${REALITY_DEST}"
-  if [[ "${SELFSTEAL_ENABLED:-0}" == "1" && -n "${SELFSTEAL_DOMAIN:-}" ]]; then
-    r_sni="${SELFSTEAL_DOMAIN}"
-  fi
-  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-    proxies="  - { name: ANYTLS, type: anytls, server: ${SERVER_IP}, port: ${ANYTLS_PORT}, password: ${ANYTLS_PASS}, client-fingerprint: chrome, udp: true, idle-session-check-interval: 30, idle-session-timeout: 30, min-idle-session: 0, sni: ${HY2_SNI}, alpn: [ h2, http/1.1 ], skip-cert-verify: true }
-  - { name: HY2, type: hysteria2, server: ${SERVER_IP}, port: ${HY2_PORT}, password: ${HY2_PASS}, obfs: salamander, obfs-password: ${HY2_OBFS_PASS}, sni: ${HY2_SNI}, skip-cert-verify: true, alpn: [ h3 ] }"
-    names="ANYTLS, HY2"
-  else
-    proxies="  - { name: REALITY, type: vless, server: ${SERVER_IP}, port: ${REALITY_PORT}, uuid: ${UUID}, network: tcp, tls: true, udp: true, flow: xtls-rprx-vision, servername: ${r_sni}, client-fingerprint: chrome, reality-opts: { public-key: ${REALITY_PUBLIC}, short-id: ${SHORT_ID} } }
-  - { name: HY2, type: hysteria2, server: ${SERVER_IP}, port: ${HY2_PORT}, password: ${HY2_PASS}, obfs: salamander, obfs-password: ${HY2_OBFS_PASS}, sni: ${HY2_SNI}, skip-cert-verify: true, alpn: [ h3 ] }"
-    names="REALITY, HY2"
-  fi
-  if [[ -n "${CDN_LINK}" ]]; then
-    proxies="${proxies}
-  - { name: CDN, type: vless, server: ${CDN_DOMAIN}, port: 443, uuid: ${UUID}, network: ws, tls: true, udp: true, servername: ${CDN_DOMAIN}, client-fingerprint: chrome, ws-opts: { path: ${CDN_PATH}, headers: { Host: ${CDN_DOMAIN} } } }"
-    names="${names}, CDN"
-  fi
-
-  cat <<EOF
-# Clash.Meta / mihomo 配置 (Clash Verge / FlClash / Stash 可用)
+    cat > "$clash_file" <<EOF
 mixed-port: 7890
-allow-lan: false
+allow-lan: true
 mode: rule
 log-level: info
 ipv6: true
-
-dns:
-  enable: true
-  ipv6: true
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-    - '*.lan'
-    - '*.local'
-    - '+.pool.ntp.org'
-    - 'time.*.com'
-    - 'time.*.apple.com'
-    - localhost.ptlogin2.qq.com
-  nameserver:
-    - https://223.5.5.5/dns-query
-    - https://1.12.12.12/dns-query
-  fallback:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
-  fallback-filter:
-    geoip: true
-    geoip-code: CN
-
 proxies:
-${proxies}
+EOF
 
+    cat >> "$clash_file" <<EOF
+  - name: "reality${node_suffix}"
+    type: vless
+    server: ${PUB_IP}
+    port: ${PORT_REALITY}
+    uuid: ${UUID}
+    network: tcp
+    tls: true
+    udp: false
+    flow: xtls-rprx-vision
+    servername: ${REALITY_SNI}
+    reality-opts:
+      public-key: ${REALITY_PUB}
+      short-id: ${REALITY_SID}
+    client-fingerprint: chrome
+EOF
+
+    cat >> "$clash_file" <<EOF
 proxy-groups:
   - name: PROXY
-    type: fallback
-    url: http://www.gstatic.com/generate_204
-    interval: 120
-    proxies: [ ${names} ]
+    type: select
+    proxies:
+      - DIRECT
+EOF
 
+    echo "      - reality${node_suffix}" >> "$clash_file"
+
+    cat >> "$clash_file" <<'EOF'
 rules:
-  # 局域网 / 私有地址直连 (避免路由器后台 / NAS / localhost 走代理)
-  - GEOIP,private,DIRECT,no-resolve
-  # AI 服务显式走代理 (放在国内直连之前, 防止误判, 保证出口稳定一致)
-  - DOMAIN-SUFFIX,openai.com,PROXY
-  - DOMAIN-SUFFIX,chatgpt.com,PROXY
-  - DOMAIN-SUFFIX,oaistatic.com,PROXY
-  - DOMAIN-SUFFIX,oaiusercontent.com,PROXY
-  - DOMAIN-SUFFIX,anthropic.com,PROXY
-  - DOMAIN-SUFFIX,claude.ai,PROXY
-  - DOMAIN-SUFFIX,cursor.com,PROXY
-  - DOMAIN-SUFFIX,cursor.sh,PROXY
-  - DOMAIN-SUFFIX,cursor-cdn.com,PROXY
-  - DOMAIN-SUFFIX,cursorapi.com,PROXY
-  - GEOSITE,openai,PROXY
-  # 广告拦截 (可选, 不需要可删掉这行)
-  - GEOSITE,category-ads-all,REJECT
-  # 国内域名 / IP 直连
-  - GEOSITE,CN,DIRECT
-  - GEOIP,CN,DIRECT
-  # 其余走代理
   - MATCH,PROXY
 EOF
+
+    chmod 600 "$clash_file" 2>/dev/null || true
+    info "Clash.Meta 配置已导出: $clash_file"
 }
 
-gen_singbox_client() {
-  local nodes tags default_out reality_out hy2_out anytls_out cdn_out r_sni="${REALITY_DEST}"
-  if [[ "${SELFSTEAL_ENABLED:-0}" == "1" && -n "${SELFSTEAL_DOMAIN:-}" ]]; then
-    r_sni="${SELFSTEAL_DOMAIN}"
-  fi
-  reality_out="$(cat <<EOF
-    {
-      "type": "vless",
-      "tag": "REALITY",
-      "server": "${SERVER_IP}",
-      "server_port": ${REALITY_PORT},
-      "uuid": "${UUID}",
-      "flow": "xtls-rprx-vision",
-      "tls": {
-        "enabled": true,
-        "server_name": "${r_sni}",
-        "utls": { "enabled": true, "fingerprint": "chrome" },
-        "reality": { "enabled": true, "public_key": "${REALITY_PUBLIC}", "short_id": "${SHORT_ID}" }
-      }
-    }
-EOF
-)"
-  hy2_out="$(cat <<EOF
-    {
-      "type": "hysteria2",
-      "tag": "HY2",
-      "server": "${SERVER_IP}",
-      "server_port": ${HY2_PORT},
-      "password": "${HY2_PASS}",
-      "obfs": { "type": "salamander", "password": "${HY2_OBFS_PASS}" },
-      "tls": { "enabled": true, "server_name": "${HY2_SNI}", "insecure": true, "alpn": ["h3"] }
-    }
-EOF
-)"
-  if [[ "${ANYTLS_ENABLED:-0}" == "1" ]]; then
-    anytls_out="$(cat <<EOF
-    {
-      "type": "anytls",
-      "tag": "ANYTLS",
-      "server": "${SERVER_IP}",
-      "server_port": ${ANYTLS_PORT},
-      "password": "${ANYTLS_PASS}",
-      "idle_session_check_interval": "30s",
-      "idle_session_timeout": "30s",
-      "min_idle_session": 0,
-      "tls": {
-        "enabled": true,
-        "server_name": "${HY2_SNI}",
-        "insecure": true,
-        "alpn": ["h2", "http/1.1"],
-        "utls": { "enabled": true, "fingerprint": "chrome" }
-      }
-    }
-EOF
-)"
-    nodes="${anytls_out},
-${hy2_out}"
-    tags="\"ANYTLS\", \"HY2\""
-    default_out="ANYTLS"
-  else
-    nodes="${reality_out},
-${hy2_out}"
-    tags="\"REALITY\", \"HY2\""
-    default_out="REALITY"
-  fi
+# -----------------------
+# 最终输出
+echo ""
+echo "=========================================="
+info "🎉 Sing-box 部署完成!"
+echo "=========================================="
+echo ""
+info "📋 配置信息:"
+$ENABLE_REALITY && echo "   Reality 端口: $PORT_REALITY | UUID: $UUID"
+echo "   服务器: $PUB_IP"
+echo "   Reality server_name(SNI): ${REALITY_SNI:-addons.mozilla.org}"
+echo ""
+info "📂 文件位置:"
+echo "   配置: $CONFIG_PATH"
+echo "   服务: $SERVICE_PATH"
+echo ""
+info "📜 客户端链接:"
+generate_uris | while IFS= read -r line; do
+    echo "   $line"
+done
+echo ""
+generate_clash_config
+echo "   Clash.Meta: /etc/sing-box/clash-meta.yaml"
+echo ""
+info "🔧 管理命令:"
+if [ "$OS" = "alpine" ]; then
+    echo "   启动: rc-service sing-box start"
+    echo "   停止: rc-service sing-box stop"
+    echo "   重启: rc-service sing-box restart"
+    echo "   状态: rc-service sing-box status"
+    echo "   日志: tail -f /var/log/sing-box.log"
+else
+    echo "   启动: systemctl start sing-box"
+    echo "   停止: systemctl stop sing-box"
+    echo "   重启: systemctl restart sing-box"
+    echo "   状态: systemctl status sing-box"
+    echo "   日志: journalctl -u sing-box -f"
+fi
+echo ""
+echo "=========================================="
 
-  if [[ -n "${CDN_LINK}" ]]; then
-    cdn_out="$(cat <<EOF
-    {
-      "type": "vless",
-      "tag": "CDN",
-      "server": "${CDN_DOMAIN}",
-      "server_port": 443,
-      "uuid": "${UUID}",
-      "tls": {
-        "enabled": true,
-        "server_name": "${CDN_DOMAIN}",
-        "utls": { "enabled": true, "fingerprint": "chrome" }
-      },
-      "transport": { "type": "ws", "path": "${CDN_PATH}", "headers": { "Host": "${CDN_DOMAIN}" } }
-    }
-EOF
-)"
-    nodes="${nodes},
-${cdn_out}"
-    tags="${tags}, \"CDN\""
-  fi
+# -----------------------
+# 创建 sb 管理脚本
+SB_PATH="/usr/local/bin/sb"
+info "正在创建 sb 管理面板: $SB_PATH"
 
-  cat <<EOF
-{
-  "log": { "level": "info", "timestamp": true },
-  "dns": {
-    "servers": [
-      { "tag": "remote", "address": "tls://8.8.8.8", "detour": "PROXY" },
-      { "tag": "local", "address": "223.5.5.5", "detour": "direct" }
-    ],
-    "rules": [
-      { "rule_set": "geosite-cn", "server": "local" }
-    ],
-    "final": "remote",
-    "strategy": "prefer_ipv4"
-  },
-  "inbounds": [
-    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }
-  ],
-  "outbounds": [
-    { "type": "selector", "tag": "PROXY", "outbounds": [ ${tags} ], "default": "${default_out}" },
-${nodes},
-    { "type": "direct", "tag": "direct" }
-  ],
-  "route": {
-    "rules": [
-      { "action": "sniff" },
-      { "protocol": "dns", "action": "hijack-dns" },
-      { "ip_is_private": true, "outbound": "direct" },
-      { "domain_suffix": ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "anthropic.com", "claude.ai", "cursor.com", "cursor.sh", "cursor-cdn.com", "cursorapi.com"], "outbound": "PROXY" },
-      { "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" }
-    ],
-    "rule_set": [
-      { "type": "remote", "tag": "geosite-cn", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs", "download_detour": "PROXY" },
-      { "type": "remote", "tag": "geoip-cn", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs", "download_detour": "PROXY" }
-    ],
-    "final": "PROXY",
-    "auto_detect_interface": true
-  }
-}
-EOF
-}
+cat > "$SB_PATH" <<'SB_SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
 
-load_env() {
-  if [[ -f "${SB_ENV}" ]]; then
-    # shellcheck disable=SC1090
-    . "${SB_ENV}"
-    HY2_OBFS_PASS="${HY2_OBFS_PASS:-$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | cut -c1-24)}"
-    ANYTLS_PASS="${ANYTLS_PASS:-$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | cut -c1-24)}"
-    ANYTLS_ENABLED="${ANYTLS_ENABLED:-0}"
-    if [[ "${ANYTLS_ENABLED}" == "1" ]]; then
-      ANYTLS_PORT="${REALITY_PORT:-443}"
+info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
+warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
+err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
+
+CONFIG_PATH="/etc/sing-box/config.json"
+CACHE_FILE="/etc/sing-box/.config_cache"
+SERVICE_NAME="sing-box"
+
+# 检测系统
+detect_os() {
+    if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        ID="${ID:-}"
+        ID_LIKE="${ID_LIKE:-}"
     else
-      ANYTLS_PORT="${ANYTLS_PORT:-${REALITY_PORT:-443}}"
+        ID=""
+        ID_LIKE=""
     fi
-    SELFSTEAL_ENABLED="${SELFSTEAL_ENABLED:-0}"
-    SELFSTEAL_DOMAIN="${SELFSTEAL_DOMAIN:-}"
-    SELFSTEAL_PORT="${SELFSTEAL_PORT:-8553}"
-    return 0
-  fi
-  return 1
+
+    if echo "$ID $ID_LIKE" | grep -qi "alpine"; then
+        OS="alpine"
+    elif echo "$ID $ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
+        OS="debian"
+    elif echo "$ID $ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
+        OS="redhat"
+    else
+        OS="unknown"
+    fi
 }
 
-# ------------------------------------------------------------------ 动作
-do_install() {
-  require_root; detect_os; detect_arch
-  install_deps; ensure_time_sync; enable_bbr; install_singbox
-  gen_params; gen_cert; write_config; setup_service; open_firewall
-  if ! prompt_selfsteal_default; then
-    print_info
-  fi
-  print_ufw_hint
-  echo
-  info "全部完成! 把上面的分享链接导入客户端即可。"
+detect_os
+
+# 服务控制
+service_start() {
+    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" start || systemctl start "$SERVICE_NAME"
+}
+service_stop() {
+    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" stop || systemctl stop "$SERVICE_NAME"
+}
+service_restart() {
+    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" restart || systemctl restart "$SERVICE_NAME"
+}
+service_status() {
+    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" status || systemctl status "$SERVICE_NAME" --no-pager
 }
 
-prompt_selfsteal_default() {
-  title "默认推荐: 开启 REALITY 偷自己"
-  echo "如果你有一个域名已解析到本机 IP (${SERVER_IP}), 建议现在开启偷自己作为主线。"
-  echo "这样 SNI / IP / 证书 / 地理位置完全自洽, 抗主动探测能力最好。"
-  echo
-  read -rp "现在配置偷自己? [Y/n] " ans
-  if [[ "${ans:-Y}" =~ ^[Nn]$ ]]; then
-    warn "已跳过偷自己, 当前保持默认偷别人模式 (dest=${REALITY_DEST})"
-    return 1
-  fi
+# 生成随机值
+rand_port() { shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50001 + 10000)); }
+rand_pass() { openssl rand -base64 16 | tr -d '\n\r' || head -c 16 /dev/urandom | base64 | tr -d '\n\r'; }
+rand_uuid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16 | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1\2\3\4-\5\6-\7\8-\9\10-\11\12\13\14\15\16/'; }
 
-  do_selfsteal
-  [[ "${SELFSTEAL_ENABLED:-0}" == "1" ]]
+# URL 编码
+url_encode() {
+    printf "%s" "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/+/%2B/g' -e 's/\//%2F/g' -e 's/=/%3D/g'
 }
 
-do_info() {
-  require_root
-  if ! load_env; then error "未找到节点信息, 请先安装"; exit 1; fi
-  print_info
+is_valid_port() {
+    local port="${1:-}"
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
 }
 
-do_add_cdn() {
-  require_root
-  if ! load_env; then error "未找到节点, 请先安装 (菜单 1)"; exit 1; fi
+# 读取配置
+read_config() {
+    if [ ! -f "$CONFIG_PATH" ]; then
+        err "未找到配置文件: $CONFIG_PATH"
+        return 1
+    fi
+    
+    PROTOCOL_FILE="/etc/sing-box/.protocols"
+    if [ -f "$PROTOCOL_FILE" ]; then
+        . "$PROTOCOL_FILE"
+    fi
+    
+    # 加载缓存文件（包含端口密码等详细配置）
+    if [ -f "$CACHE_FILE" ]; then
+        . "$CACHE_FILE"
+    fi
+    
+    REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
+    CUSTOM_IP="${CUSTOM_IP:-}"
 
-  title "添加 / 更新 Cloudflare CDN 节点"
-  echo "前提: 你有一个域名, 已在 Cloudflare 添加 A 记录指向本机 IP (${SERVER_IP}),"
-  echo "      并开启橙云代理 (Proxied), SSL/TLS 加密模式设为 Full。"
-  echo
-  read -rp "请输入你的域名 (如 cdn.example.com): " dom
-  dom="$(echo "${dom}" | tr -d ' ')"
-  if [[ -z "${dom}" ]]; then error "域名不能为空"; exit 1; fi
+if [ "${ENABLE_REALITY:-false}" = "true" ]; then
+    REALITY_SID=$(jq -r '
+        .inbounds[]
+        | select(.tls.reality.enabled == true)
+        | .tls.reality.short_id[0] // empty
+    ' "$CONFIG_PATH" | head -n1)
 
-  CDN_DOMAIN="${dom}"
-  CDN_PATH="${CDN_PATH:-/$(openssl rand -hex 6)}"
-  CDN_PORT="${CDN_PORT:-8443}"
-  CDN_ENABLED=1
-
-  gen_cdn_cert
-  save_env
-  write_config
-  systemctl restart sing-box
-  open_firewall
-  sleep 1
-  if systemctl is-active --quiet sing-box; then
-    info "CDN 节点已启用"
-  else
-    error "重启失败, 查看: journalctl -u sing-box -e"; exit 1
-  fi
-
-  echo
-  warn "请在 Cloudflare 完成以下设置 (很重要):"
-  echo "  1. DNS: ${CDN_DOMAIN} → A记录 → ${SERVER_IP}, 代理状态=已代理(橙云)"
-  echo "  2. SSL/TLS → 概述 → 加密模式选 [Full] (完全, 非严格)"
-  echo "  3. 等待 1-2 分钟 DNS 生效后即可使用"
-  echo
-  print_info
+    [ -f /etc/sing-box/.reality_pub ] && REALITY_PUB=$(cat /etc/sing-box/.reality_pub)
+    REALITY_PORT=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+    REALITY_UUID=$(jq -r '.inbounds[] | select(.type=="vless") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
+    REALITY_PK=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
+fi
 }
 
-do_remove_cdn() {
-  require_root
-  if ! load_env; then error "未找到节点"; exit 1; fi
-  CDN_ENABLED=0; CDN_DOMAIN=""; CDN_PATH=""
-  save_env
-  rm -f "${SB_CDN_CERT}" "${SB_CDN_KEY}"
-  write_config
-  systemctl restart sing-box
-  info "CDN 节点已移除"
+# 获取公网IP（原始方法）
+get_public_ip() {
+    local ip=""
+    for url in "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
+        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
+        [ -n "$ip" ] && echo "$ip" && return 0
+    done
+    echo "YOUR_SERVER_IP"
 }
 
-do_subs() {
-  require_root
-  if ! load_env; then error "未找到节点, 请先安装"; exit 1; fi
-  gen_subscriptions
-  echo
-  title "base64 订阅内容 (复制到 v2rayN/NekoBox 的 '从剪贴板导入订阅')"
-  cat "${SB_SUB_DIR}/base64.txt"; echo
+# 生成并保存URI
+generate_uris() {
+    read_config || return 1
+
+    # 优先使用用户自定义入口 IP
+    if [ -n "${CUSTOM_IP:-}" ]; then
+        PUBLIC_IP="$CUSTOM_IP"
+    else
+        PUBLIC_IP=$(get_public_ip)
+    fi
+
+    node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
+    
+    URI_FILE="/etc/sing-box/uris.txt"
+    > "$URI_FILE"
+    
+    REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
+    echo "=== VLESS Reality ===" >> "$URI_FILE"
+    echo "vless://${REALITY_UUID}@${PUBLIC_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${node_suffix}" >> "$URI_FILE"
+    echo "" >> "$URI_FILE"
+
+    info "URI 已保存到: $URI_FILE"
 }
 
-do_enable_anytls() {
-  require_root
-  if ! load_env; then error "未找到节点, 请先安装"; exit 1; fi
-  ensure_time_sync
-  ANYTLS_ENABLED=1
-  ANYTLS_PORT="${REALITY_PORT:-443}"
-  SELFSTEAL_ENABLED=0
-  save_env
-  write_config
-  systemctl restart sing-box
-  open_firewall
-  sleep 1
-  if systemctl is-active --quiet sing-box; then
-    info "AnyTLS 已启用 (${ANYTLS_PORT}/tcp), REALITY 已停止监听"
-  else
-    error "sing-box 启动失败, 查看: journalctl -u sing-box -e"; exit 1
-  fi
-  print_info
-}
+generate_clash_config() {
+    read_config || return 1
 
-do_disable_anytls() {
-  require_root
-  if ! load_env; then error "未找到节点"; exit 1; fi
-  ensure_time_sync
-  ANYTLS_ENABLED=0
-  ANYTLS_PORT="${REALITY_PORT:-443}"
-  save_env
-  write_config
-  systemctl restart sing-box
-  info "AnyTLS 已关闭, REALITY 已恢复监听 ${REALITY_PORT}/tcp"
-  print_info
-}
+    if [ -n "${CUSTOM_IP:-}" ]; then
+        PUBLIC_IP="$CUSTOM_IP"
+    else
+        PUBLIC_IP=$(get_public_ip)
+    fi
 
-# ------------------------------------------------------------------ 偷自己 (steal-yourself)
-do_selfsteal() {
-  require_root
-  if ! load_env; then error "未找到节点, 请先安装 (菜单 1)"; exit 1; fi
-  ensure_time_sync
+    node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
+    CLASH_FILE="/etc/sing-box/clash-meta.yaml"
 
-  title "开启 REALITY 偷自己模式 (本机 nginx + Let's Encrypt 真证书)"
-  echo "原理: REALITY 仍独占公网 0.0.0.0:443; 本机 nginx 仅监听回环"
-  echo "      127.0.0.1:${SELFSTEAL_PORT}, 用你域名的正式证书提供一个真实小站。"
-  echo "      REALITY 把握手转发给本机 nginx => 探测者看到真站+有效证书, IP/SNI/证书/地理位置全自洽。"
-  echo
-  echo "前提: 域名已添加 A 记录解析到本机公网 IP (${SERVER_IP}), 且 80 端口未被占用/未被封。"
-  echo
-  read -rp "请输入你的域名 (如 vps.example.com): " dom
-  dom="$(echo "${dom}" | tr -d ' ')"
-  if [[ -z "${dom}" ]]; then error "域名不能为空"; exit 1; fi
-  SELFSTEAL_DOMAIN="${dom}"
-  ANYTLS_ENABLED=0
-  ANYTLS_PORT="${REALITY_PORT:-443}"
-  SELFSTEAL_PORT="${SELFSTEAL_PORT:-8553}"
-  # 防止与 CDN 端口冲突
-  if [[ "${SELFSTEAL_PORT}" == "${CDN_PORT:-8443}" ]]; then
-    SELFSTEAL_PORT=8553
-  fi
-
-  warn "请确认 ${SELFSTEAL_DOMAIN} 已解析到 ${SERVER_IP} (DNS 未生效会导致签证书失败)"
-  read -rp "已确认解析? 继续? [y/N] " ans
-  [[ "${ans:-N}" =~ ^[Yy]$ ]] || { info "已取消"; return; }
-
-  # 1) 依赖 (nginx + acme.sh 所需的 socat/cron)
-  title "安装 nginx / socat / cron"
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y >/dev/null 2>&1 || true
-  apt-get install -y nginx socat cron >/dev/null 2>&1
-  info "依赖安装完成"
-
-  # 2) acme.sh
-  local acme="${HOME}/.acme.sh/acme.sh"
-  if [[ ! -x "${acme}" ]]; then
-    title "安装 acme.sh"
-    curl -fsSL https://get.acme.sh | sh >/dev/null 2>&1 || true
-  fi
-  if [[ ! -x "${acme}" ]]; then
-    error "acme.sh 安装失败, 请检查网络后重试"; exit 1
-  fi
-  "${acme}" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
-
-  # 3) 签发证书 (standalone 需独占 80 端口; 先停 nginx, 防止 apt 装好后默认占用 80)
-  title "申请 Let's Encrypt 证书 (standalone:80)"
-  systemctl stop nginx 2>/dev/null || true
-  if ! "${acme}" --issue -d "${SELFSTEAL_DOMAIN}" --standalone --keylength ec-256 >/dev/null 2>&1; then
-    error "证书签发失败! 常见原因: 域名未解析到本机 / 80 端口被占用或被运营商封锁。"
-    error "请确认 'dig +short ${SELFSTEAL_DOMAIN}' 返回 ${SERVER_IP}, 且 80 端口可用后重试。"
-    exit 1
-  fi
-  # 安装证书到固定路径, 并设置续期后自动 reload nginx 与 sing-box
-  "${acme}" --install-cert -d "${SELFSTEAL_DOMAIN}" --ecc \
-    --fullchain-file "${SB_SELF_CERT}" \
-    --key-file "${SB_SELF_KEY}" \
-    --reloadcmd "systemctl reload nginx; systemctl restart sing-box" >/dev/null 2>&1
-  chmod 600 "${SB_SELF_KEY}"
-  info "证书已签发并安装 (自动续期已配置)"
-
-  # 4) 伪装站点内容 (真实感个人主页, 全内联无外链, 不依赖任何 CDN/字体)
-  mkdir -p "${SB_SELF_WWW}"
-  cat > "${SB_SELF_WWW}/index.html" <<'SELFSTEAL_HTML'
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Daan Visser</title>
-<style>
-  :root { --bg:#0f1115; --card:#171a21; --fg:#e7e9ee; --muted:#9aa3b2; --accent:#6ea8fe; }
-  * { box-sizing:border-box; }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         background:var(--bg); color:var(--fg);
-         font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
-         line-height:1.6; padding:24px; }
-  .card { width:100%; max-width:640px; background:var(--card); border:1px solid #232733;
-          border-radius:16px; padding:40px; }
-  .avatar { width:72px; height:72px; border-radius:50%; background:linear-gradient(135deg,#6ea8fe,#9b8cff);
-            display:flex; align-items:center; justify-content:center; font-size:28px; font-weight:700; color:#0f1115; }
-  h1 { margin:20px 0 4px; font-size:26px; }
-  .role { color:var(--muted); margin:0 0 20px; font-size:15px; }
-  p { color:#c7cdd9; margin:0 0 16px; }
-  .links { display:flex; flex-wrap:wrap; gap:12px; margin-top:24px; }
-  .links a { color:var(--accent); text-decoration:none; border:1px solid #2a3140; padding:8px 14px;
-             border-radius:10px; font-size:14px; transition:.15s; }
-  .links a:hover { border-color:var(--accent); }
-  footer { margin-top:28px; color:var(--muted); font-size:13px; border-top:1px solid #232733; padding-top:16px; }
-</style>
-</head>
-<body>
-  <main class="card">
-    <div class="avatar">DV</div>
-    <h1>Daan Visser</h1>
-    <p class="role">Software engineer &amp; backend developer</p>
-    <p>Hi, I'm Daan — a developer based in Amsterdam. I work mostly on distributed systems,
-       APIs and a bit of infrastructure. This is my small corner of the web where I keep notes
-       and the occasional side project.</p>
-    <p>Currently tinkering with self-hosting, networking and home-lab automation.</p>
-    <div class="links">
-      <a href="/blog/">Blog</a>
-      <a href="/projects/">Projects</a>
-      <a href="/about/">About</a>
-      <a href="mailto:hello@example.com">Contact</a>
-    </div>
-    <footer>Amsterdam, Netherlands · © 2026 Daan Visser</footer>
-  </main>
-</body>
-</html>
-SELFSTEAL_HTML
-
-  # 5) nginx 仅监听回环, 不碰公网 80/443
-  title "部署 nginx 伪装站 (仅监听 127.0.0.1:${SELFSTEAL_PORT})"
-  # 禁用 Debian/Ubuntu 默认站点 (它会占用公网 80, 留着会暴露默认页)
-  rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-  cat > "${SB_SELF_NGINX}" <<EOF
-server {
-    listen 127.0.0.1:${SELFSTEAL_PORT} ssl;
-    http2 on;
-    server_name ${SELFSTEAL_DOMAIN};
-
-    ssl_certificate     ${SB_SELF_CERT};
-    ssl_certificate_key ${SB_SELF_KEY};
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    root  ${SB_SELF_WWW};
-    index index.html;
-
-    location / {
-        try_files \$uri \$uri/ /index.html;
-    }
-}
+    cat > "$CLASH_FILE" <<EOF
+mixed-port: 7890
+allow-lan: true
+mode: rule
+log-level: info
+ipv6: true
+proxies:
 EOF
-  if ! nginx -t >/dev/null 2>&1; then
-    error "nginx 配置校验失败:"; nginx -t; exit 1
-  fi
-  systemctl enable nginx >/dev/null 2>&1 || true
-  systemctl restart nginx
-  info "nginx 伪装站已就绪"
 
-  # 6) 切换 REALITY 到偷自己, 重写配置并重启
-  SELFSTEAL_ENABLED=1
-  save_env
-  write_config
-  systemctl restart sing-box
-  sleep 1
-  if systemctl is-active --quiet sing-box; then
-    info "REALITY 已切换为偷自己模式 (SNI=${SELFSTEAL_DOMAIN})"
-  else
-    error "sing-box 启动失败, 查看: journalctl -u sing-box -e"; exit 1
-  fi
+    cat >> "$CLASH_FILE" <<EOF
+  - name: "reality${node_suffix}"
+    type: vless
+    server: ${PUBLIC_IP}
+    port: ${REALITY_PORT}
+    uuid: ${REALITY_UUID}
+    network: tcp
+    tls: true
+    udp: false
+    flow: xtls-rprx-vision
+    servername: ${REALITY_SNI}
+    reality-opts:
+      public-key: ${REALITY_PUB}
+      short-id: ${REALITY_SID}
+    client-fingerprint: chrome
+EOF
 
-  echo
-  warn "后续提示:"
-  echo "  - 证书由 acme.sh 自动续期, 续期后会自动 reload nginx 与 sing-box。"
-  echo "  - 用浏览器访问 https://${SELFSTEAL_DOMAIN} 应看到一个正常的小站 (说明伪装生效)。"
-  echo "  - 关闭偷自己: bash $0 unself (REALITY 会回退到偷别人模式)。"
-  echo
-  print_info
+    cat >> "$CLASH_FILE" <<EOF
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+EOF
+
+    echo "      - reality${node_suffix}" >> "$CLASH_FILE"
+
+    cat >> "$CLASH_FILE" <<'EOF'
+rules:
+  - MATCH,PROXY
+EOF
+
+    chmod 600 "$CLASH_FILE" 2>/dev/null || true
+    info "Clash.Meta 配置已保存到: $CLASH_FILE"
 }
 
-do_unselfsteal() {
-  require_root
-  if ! load_env; then error "未找到节点"; exit 1; fi
-  SELFSTEAL_ENABLED=0
-  save_env
-  # 关闭并清理 nginx 伪装站 (保留已签发证书, 便于将来再次启用)
-  if [[ -f "${SB_SELF_NGINX}" ]]; then
-    rm -f "${SB_SELF_NGINX}"
-    if command -v nginx >/dev/null 2>&1; then
-      nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+# 查看URI
+action_view_uri() {
+    info "正在生成并显示 URI..."
+    generate_uris || { err "生成 URI 失败"; return 1; }
+    generate_clash_config || { err "生成 Clash 配置失败"; return 1; }
+    echo ""
+    cat /etc/sing-box/uris.txt
+    echo ""
+    info "Clash.Meta 文件: /etc/sing-box/clash-meta.yaml"
+}
+
+# 查看配置文件路径
+action_view_config() {
+    echo "$CONFIG_PATH"
+}
+
+# 编辑配置
+action_edit_config() {
+    if [ ! -f "$CONFIG_PATH" ]; then
+        err "配置文件不存在: $CONFIG_PATH"
+        return 1
     fi
-  fi
-  write_config
-  systemctl restart sing-box
-  info "偷自己模式已关闭, REALITY 已回退到偷别人模式 (dest=${REALITY_DEST})"
+    
+    ${EDITOR:-nano} "$CONFIG_PATH" 2>/dev/null || ${EDITOR:-vi} "$CONFIG_PATH"
+    
+    if command -v sing-box >/dev/null 2>&1; then
+        if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
+            info "配置校验通过,已重启服务"
+            service_restart || warn "重启失败"
+            generate_uris || true
+        else
+            warn "配置校验失败,服务未重启"
+        fi
+    fi
 }
 
-do_restart() {
-  require_root
-  if load_env; then
-    save_env
-    write_config
-  fi
-  systemctl restart sing-box && info "已重启"
-}
-do_status()  { require_root; systemctl status sing-box --no-pager || true; }
-do_log()     { require_root; journalctl -u sing-box -n 50 --no-pager || true; }
-
-do_update() {
-  require_root; detect_arch
-  systemctl stop sing-box 2>/dev/null || true
-  install_singbox
-  if load_env; then
-    save_env
-    write_config
-  fi
-  systemctl start sing-box
-  info "sing-box 已更新并重启"
-}
-
-do_uninstall() {
-  require_root
-  read -rp "确认卸载 sing-box 及全部配置? [y/N] " ans
-  [[ "${ans:-N}" =~ ^[Yy]$ ]] || { info "已取消"; return; }
-  systemctl stop sing-box 2>/dev/null || true
-  systemctl disable sing-box 2>/dev/null || true
-  rm -f "${SB_SERVICE}"; systemctl daemon-reload
-  # 清理偷自己的 nginx 伪装站 (保留已安装的 nginx 本体)
-  if [[ -f "${SB_SELF_NGINX}" ]]; then
-    rm -f "${SB_SELF_NGINX}"
-    command -v nginx >/dev/null 2>&1 && { nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true; }
-  fi
-  rm -rf "${SB_DIR}" "${SB_BIN}" "${SB_SELF_WWW}"
-  info "已卸载完成"
+action_reset_reality() {
+    read_config || return 1
+    
+    if [ "${ENABLE_REALITY:-false}" != "true" ]; then
+        err "Vless Reality 协议未启用"
+        return 1
+    fi
+    
+    read -p "输入新的 Vless Reality 端口(回车保持 $REALITY_PORT): " new_port
+    new_port="${new_port:-$REALITY_PORT}"
+    is_valid_port "$new_port" || { err "Vless Reality 端口非法: $new_port"; return 1; }
+    
+    info "正在停止服务..."
+    service_stop || warn "停止服务失败"
+    
+    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
+    
+    jq --argjson port "$new_port" '
+    .inbounds |= map(if .type=="vless" then .listen_port = $port else . end)
+    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+    
+    info "已启动服务并更新 Vless Reality 端口: $new_port"
+    service_start || warn "启动服务失败"
+    sleep 1
+    generate_uris || warn "生成 URI 失败"
+    generate_clash_config || warn "生成 Clash 配置失败"
 }
 
-# ------------------------------------------------------------------ 菜单
-menu() {
-  clear
-  echo -e "${BLUE}"
-  echo "  ┌──────────────────────────────────────────┐"
-  echo "  │   sing-box 翻墙节点管理脚本               │"
-  echo "  │  REALITY + HY2 | optional CDN / AnyTLS    │"
-  echo "  └──────────────────────────────────────────┘"
-  echo -e "${NC}"
-  echo "   1) 安装 / 重新安装节点"
-  echo "   2) 查看节点信息 + 二维码"
-  echo "   3) 添加 / 更新 Cloudflare CDN 节点 (隐藏真实 IP)"
-  echo "   4) 移除 CDN 节点"
-  echo "   5) 切换到 AnyTLS (443/tcp, 替代 REALITY)"
-  echo "   6) 切回 REALITY (443/tcp)"
-  echo "   7) 开启 REALITY 偷自己 (本机 nginx + 真证书, 抗探测天花板)"
-  echo "   8) 关闭 REALITY 偷自己 (回退偷别人)"
-  echo "   9) 生成客户端订阅文件 (Clash / sing-box / base64)"
-  echo "  10) 重启 sing-box"
-  echo "  11) 查看运行状态"
-  echo "  12) 查看日志"
-  echo "  13) 更新 sing-box 内核"
-  echo "  14) 卸载"
-  echo "   0) 退出"
-  echo
-  read -rp "请选择: " choice
-  case "${choice}" in
-    1)  do_install ;;
-    2)  do_info ;;
-    3)  do_add_cdn ;;
-    4)  do_remove_cdn ;;
-    5)  do_enable_anytls ;;
-    6)  do_disable_anytls ;;
-    7)  do_selfsteal ;;
-    8)  do_unselfsteal ;;
-    9)  do_subs ;;
-    10) do_restart ;;
-    11) do_status ;;
-    12) do_log ;;
-    13) do_update ;;
-    14) do_uninstall ;;
-    0)  exit 0 ;;
-    *)  warn "无效选择" ;;
-  esac
+# 更新sing-box
+action_update() {
+    info "开始更新 sing-box..."
+    if [ "$OS" = "alpine" ]; then
+        apk update && apk upgrade sing-box || bash <(curl -fsSL https://sing-box.app/install.sh)
+    else
+        bash <(curl -fsSL https://sing-box.app/install.sh)
+    fi
+    
+    info "更新完成,已重启服务..."
+    if command -v sing-box >/dev/null 2>&1; then
+        NEW_VER=$(sing-box version 2>/dev/null | head -n1)
+        info "当前版本: $NEW_VER"
+        service_restart || warn "重启失败"
+    fi
 }
 
-# ------------------------------------------------------------------ 入口
-main() {
-  case "${1:-menu}" in
-    install)    do_install ;;
-    info)       do_info ;;
-    cdn)        do_add_cdn ;;
-    rmcdn)      do_remove_cdn ;;
-    anytls)     do_enable_anytls ;;
-    rmanytls)   do_disable_anytls ;;
-    self)       do_selfsteal ;;
-    unself)     do_unselfsteal ;;
-    sub|subs)   do_subs ;;
-    restart)    do_restart ;;
-    status)     do_status ;;
-    log)        do_log ;;
-    update)     do_update ;;
-    uninstall)  do_uninstall ;;
-    menu|"")    menu ;;
-    *) echo "用法: $0 [install|info|cdn|rmcdn|anytls|rmanytls|self|unself|sub|restart|status|log|update|uninstall]"; exit 1 ;;
-  esac
+# 卸载
+action_uninstall() {
+    read -p "确认卸载 sing-box?(y/N): " confirm
+    [[ ! "$confirm" =~ ^[Yy]$ ]] && info "已取消" && return 0
+    
+    info "正在卸载..."
+    service_stop || true
+    if [ "$OS" = "alpine" ]; then
+        rc-update del sing-box default 2>/dev/null || true
+        rm -f /etc/init.d/sing-box
+        apk del sing-box 2>/dev/null || true
+    else
+        systemctl stop sing-box 2>/dev/null || true
+        systemctl disable sing-box 2>/dev/null || true
+        rm -f /etc/systemd/system/sing-box.service
+        systemctl daemon-reload 2>/dev/null || true
+        apt purge -y sing-box >/dev/null 2>&1 || true
+    fi
+    rm -rf /etc/sing-box /var/log/sing-box* /usr/local/bin/sb /usr/bin/sing-box /root/node_names.txt 2>/dev/null || true
+    info "卸载完成"
 }
 
-main "$@"
+# 动态生成菜单
+show_menu() {
+    read_config 2>/dev/null || true
+    
+    cat <<'MENU'
+
+==========================
+ Sing-box 管理面板 (快速指令sb)
+==========================
+1) 查看协议链接
+2) 查看配置文件路径
+3) 编辑配置文件
+4) 导出 Clash.Meta 配置
+MENU
+
+    declare -g -A MENU_MAP
+    local option=5
+    echo "$option) 重置 Vless Reality 端口"
+    MENU_MAP[$option]="reset_reality"
+    option=$((option + 1))
+
+    MENU_MAP[$option]="start"
+    echo "$option) 启动服务"
+    option=$((option + 1))
+    
+    MENU_MAP[$option]="stop"
+    echo "$((option))) 停止服务"
+    option=$((option + 1))
+    
+    MENU_MAP[$option]="restart"
+    echo "$((option))) 重启服务"
+    option=$((option + 1))
+    
+    MENU_MAP[$option]="status"
+    echo "$((option))) 查看状态"
+    option=$((option + 1))
+    
+    MENU_MAP[$option]="update"
+    echo "$((option))) 更新 sing-box"
+    option=$((option + 1))
+
+    MENU_MAP[$option]="uninstall"
+    echo "$((option))) 卸载 sing-box"
+    
+    cat <<MENU2
+0) 退出
+==========================
+MENU2
+}
+
+# 主循环
+while true; do
+    show_menu
+    read -p "请输入选项: " opt
+    
+    # 处理退出
+    if [ "$opt" = "0" ]; then
+        exit 0
+    fi
+    
+    # 处理固定选项
+    case "$opt" in
+        1) action_view_uri ;;
+        2) action_view_config ;;
+        3) action_edit_config ;;
+        4) generate_clash_config ;;
+        *)
+            action="${MENU_MAP[$opt]:-}"
+            case "$action" in
+                reset_reality) action_reset_reality ;;
+                start) service_start && info "已启动" ;;
+                stop) service_stop && info "已停止" ;;
+                restart) service_restart && info "已重启" ;;
+                status) service_status ;;
+                update) action_update ;;
+                uninstall) action_uninstall; exit 0 ;;
+                *) warn "无效选项: $opt" ;;
+            esac
+            ;;
+    esac
+    
+    echo ""
+done
+SB_SCRIPT
+
+chmod +x "$SB_PATH"
+ln -sf /usr/local/bin/sb /usr/bin/sb
+info "✅ 管理面板已创建,可输入 sb 打开管理面板"
