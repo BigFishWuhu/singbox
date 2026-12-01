@@ -28,7 +28,8 @@ Alpine IPv6 AnyTLS 节点脚本（sing-box >= 1.12，OpenRC）
 
 不带参数时进入安装；未给端口时交互输入，范围 1-65535。
 系统要求 Alpine 稳定版 >= 3.19；3.19-3.22 自动下载官方独立二进制。
-旧系统若无法访问 GitHub，可指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256。
+旧系统使用固定版本的官方 musl 构建，经 raw.githubusercontent.com 下载并校验 SHA256。
+也可指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256 使用本地二进制。
 监听 [::]:端口，SNI 固定 amd.com；使用自签证书，客户端须跳过证书校验。
 仅开放 TCP 端口即可。主机防火墙及云安全组需自行放行 IPv6 入站。
 EOF
@@ -100,6 +101,40 @@ verify_sha256() {
     [ "$actual_digest" = "$(printf '%s' "$2" | tr 'A-F' 'a-f')" ] || die 'SHA256 校验失败，停止安装'
 }
 
+release_metadata() {
+    # Pinned, tested release. Hashes are from the official GitHub release assets.
+    # The API and github.com have no AAAA records; raw serves IPv6-only hosts.
+    binary_version=1.14.7
+    case "$(uname -m)" in
+        x86_64)
+            binary_arch=amd64
+            binary_digest=eeefe94753321ecf679d5f12e5e7c287889304be50a7185b975a55a6e900fc39
+            ;;
+        aarch64)
+            binary_arch=arm64
+            binary_digest=bac1ea2997b5483704d851bc734a88bad97843c026f3458b6440b064ecc2594f
+            ;;
+        *) die '独立二进制自动安装仅支持 x86_64/aarch64；其他架构请指定本地二进制' ;;
+    esac
+    binary_name="sing-box-${binary_version}-linux-${binary_arch}-musl"
+    binary_url="https://github.com/SagerNet/sing-box/releases/download/v${binary_version}/${binary_name}.tar.gz"
+    binary_raw_url="https://raw.githubusercontent.com/BigFishWuhu/singbox/main/assets/${binary_name}.tar.gz"
+}
+
+download_release() {
+    for source_url in "$binary_raw_url" "$binary_url"; do
+        info "下载地址：$source_url"
+        if curl --proto '=https' --proto-redir '=https' -fLsS \
+            --connect-timeout 8 --max-time 180 --retry 1 "$source_url" -o "$binary_work/release.tar.gz"; then
+            verify_sha256 "$binary_work/release.tar.gz" "$binary_digest"
+            return
+        fi
+        rm -f "$binary_work/release.tar.gz"
+        info '此下载地址不可达，尝试下一个来源'
+    done
+    die '下载失败；可上传官方二进制，并指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256'
+}
+
 install_binary() (
     umask 077
     binary_work=$(mktemp -d)
@@ -110,25 +145,9 @@ install_binary() (
         cp "$ANYTLS_LOCAL_BINARY" "$binary_work/sing-box"
         verify_sha256 "$binary_work/sing-box" "${ANYTLS_BINARY_SHA256:-}"
     else
-        case "$(uname -m)" in
-            x86_64) binary_arch=amd64 ;;
-            aarch64) binary_arch=arm64 ;;
-            *) die '独立二进制自动安装仅支持 x86_64/aarch64；其他架构请指定本地二进制' ;;
-        esac
-        info '正在下载官方 sing-box 独立二进制（不混用 Alpine 软件源）'
-        curl -fLsS --connect-timeout 10 --max-time 30 --retry 2 \
-            https://api.github.com/repos/SagerNet/sing-box/releases/latest -o "$binary_work/release.json" ||
-            die '无法访问 GitHub；纯 IPv6 服务器可上传官方二进制，并指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256'
-        binary_tag=$(jq -er '.tag_name' "$binary_work/release.json")
-        binary_version=${binary_tag#v}
-        case "$binary_version" in ''|*[!0-9.]*) die '上游返回了无效的稳定版版本号' ;; esac
-        binary_name="sing-box-${binary_version}-linux-${binary_arch}-musl"
-        binary_url=$(jq -er --arg name "$binary_name.tar.gz" '.assets[] | select(.name == $name) | .browser_download_url' "$binary_work/release.json")
-        binary_digest=$(jq -er --arg name "$binary_name.tar.gz" '.assets[] | select(.name == $name) | .digest | select(startswith("sha256:"))' "$binary_work/release.json")
-        case "$binary_url" in https://github.com/SagerNet/sing-box/releases/download/*) ;; *) die '上游返回了非官方地址' ;; esac
-        curl -fLsS --connect-timeout 10 --max-time 300 --retry 2 "$binary_url" -o "$binary_work/release.tar.gz" ||
-            die '下载失败；请上传官方二进制，并指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256'
-        verify_sha256 "$binary_work/release.tar.gz" "${binary_digest#sha256:}"
+        release_metadata
+        info "正在下载 sing-box $binary_version 官方 musl 构建（不混用 Alpine 软件源）"
+        download_release
         # Extract only the expected executable, never archive-provided paths.
         tar -xzOf "$binary_work/release.tar.gz" "$binary_name/sing-box" > "$binary_work/sing-box"
     fi

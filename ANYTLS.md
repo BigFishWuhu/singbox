@@ -2,8 +2,10 @@
 
 `anytls-alpine.sh` 适用于 Alpine 稳定版 3.19 及以上、OpenRC、已配置公网 IPv6 的服务器。
 Alpine 3.23+ 使用当前分支的 community 软件源安装 sing-box >= 1.12。
-Alpine 3.19–3.22（x86_64/aarch64）从 sing-box 官方 GitHub Releases 下载独立二进制，
-验证官方资产 SHA256 后安装至 `/usr/local/libexec/anytls/sing-box`，不混用新版 Alpine 软件包。
+Alpine 3.19–3.22（x86_64/aarch64）使用固定版本 sing-box 1.14.7 的官方 musl 构建。
+本仓库的 `assets/` 保存未修改的官方发布压缩包，优先通过支持 IPv6 的 `raw.githubusercontent.com`
+下载，失败后才尝试官方 Releases 地址；安装时无需访问 GitHub API。
+脚本使用内置的官方 SHA256 校验压缩包后，安装至 `/usr/local/libexec/anytls/sing-box`，不混用新版 Alpine 软件包。
 自动生成随机密码、`amd.com` 自签证书，监听 `[::]:端口`，设置独立的 `anytls` OpenRC 服务和开机自启。
 
 以 root 在脚本所在目录执行，端口可选 1–65535：
@@ -12,7 +14,7 @@ Alpine 3.19–3.22（x86_64/aarch64）从 sing-box 官方 GitHub Releases 下载
 sh anytls-alpine.sh install 443
 ```
 
-3.19–3.22 若无法访问 GitHub（例如只有 IPv6 出口且未配置可用的 NAT64），
+3.19–3.22 若连 `raw.githubusercontent.com` 也无法访问，
 可在能下载的电脑上获取 sing-box 官方发布的对应架构 **Linux musl 压缩包**
 （如 `sing-box-版本-linux-amd64-musl.tar.gz`），校验官方压缩包 SHA256 后解压。
 上传其中的 `sing-box` 可执行文件至服务器 `/root/sing-box`；在来源电脑计算并记录该文件的
