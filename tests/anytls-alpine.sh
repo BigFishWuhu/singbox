@@ -37,9 +37,16 @@ done
 # filesystem writes and the same generated OpenRC service as a real install.
 require_root() { :; }
 require_alpine() { :; }
+require_ipv6() { [ "${ipv6_disabled:-no}" = no ] || die 'IPv6 已关闭'; }
 install_packages() { :; }
 port_in_use() { [ "$1" = 8444 ]; }
-public_ipv6() { printf '2001:db8::1234\n'; }
+public_ip() {
+    case "$1" in
+        4) printf '198.51.100.42\n' ;;
+        6) printf '2001:db8::1234\n' ;;
+    esac
+}
+ipv6_listen_address() { printf '2: eth0    inet6 2001:db8::1234/64 scope global\n'; }
 sing_box() { :; }
 sing_box_path() { printf '/mock/sing-box\n'; }
 mkdir "$test_dir/bin"
@@ -86,4 +93,26 @@ if (set_port 9444 >/dev/null 2>&1); then die '应报告重启失败'; fi
 show_node ::1 > "$test_dir/show-output"
 grep -Fq '@[::1]:9443?' "$test_dir/show-output"
 
-printf 'AnyTLS validation, certificate, configuration and rollback checks passed\n'
+for mode in v6-v4 v4-v4; do
+    CONFIG_DIR="$test_dir/$mode"
+    CONFIG_FILE="$CONFIG_DIR/config.json"
+    SERVICE_FILE="$test_dir/$mode.init"
+    case "$mode" in
+        v6-v4) listen=2001:db8::1234; expected_uri='@[2001:db8::1234]:9443?' ;;
+        v4-v4) listen=0.0.0.0; expected_uri='@198.51.100.42:9443?'; ipv6_disabled=yes ;;
+    esac
+    expected_listen=$listen
+    main install --mode "$mode" 9443 > "$test_dir/install-output"
+    jq -e --arg listen "$expected_listen" '.inbounds[0].listen == $listen and
+        .route.default_domain_resolver.strategy == "ipv4_only" and
+        any(.route.rules[]; .ip_version == 6 and .action == "reject")' "$CONFIG_FILE" >/dev/null
+    grep -Fq "$expected_uri" "$test_dir/install-output"
+done
+if (main show 2001:db8::1 >/dev/null 2>&1); then die 'IPv4 入站应拒绝 IPv6 导入地址'; fi
+main show 203.0.113.255 > "$test_dir/show-output"
+grep -Fq '@203.0.113.255:9443?' "$test_dir/show-output"
+for host in 192.0.2.256 192.0.02.1 192.0.2 192.0.2.1.2; do
+    if validate_ipv4 "$host"; then die "错误接受 IPv4：$host"; fi
+done
+
+printf 'AnyTLS validation, address families, certificate, configuration and rollback checks passed\n'

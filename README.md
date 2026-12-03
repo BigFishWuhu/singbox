@@ -8,9 +8,9 @@
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/BigFishWuhu/singbox/main/singbox.sh)"
 ```
 
-## Alpine IPv6 AnyTLS 一键安装
+## Alpine AnyTLS 一键安装
 
-适用于 Alpine Linux 3.19 及以上、OpenRC、已配置公网 IPv6 的服务器。
+适用于 Alpine Linux 3.19 及以上、OpenRC。
 以 root 执行以下命令，`8443` 可替换为需要的 TCP 端口：
 
 ```sh
@@ -19,7 +19,15 @@ wget -O anytls-alpine.sh https://raw.githubusercontent.com/BigFishWuhu/singbox/m
 
 也可以省略 `8443`，安装时交互输入端口。安装完成后自动输出 `anytls://` 导入链接，
 并设置 OpenRC 开机自启。SNI 固定为 `amd.com`，使用自签证书，客户端须开启跳过证书校验。
-请在主机防火墙和云安全组放行所选端口的 IPv6 TCP 入站。
+
+脚本默认使用 IPv6 入口和现有系统出口。服务器已有可用的 IPv4 出口时，可以指定仅 IPv4 出站：
+
+```sh
+sh anytls-alpine.sh install --mode v6-v4 8443  # IPv6 入站，IPv4 出站
+sh anytls-alpine.sh install --mode v4-v4 9443  # IPv4 入站，IPv4 出站
+```
+
+请在主机防火墙和云安全组放行对应地址族的 TCP 端口。IPv4 NAT 入口还需映射端口。
 
 Alpine 3.19–3.22 使用固定的 sing-box 1.14.7 官方 musl 构建，从支持 IPv6 的
 `raw.githubusercontent.com` 下载本仓库保存的原始压缩包，并按内置的官方 SHA256 校验，
