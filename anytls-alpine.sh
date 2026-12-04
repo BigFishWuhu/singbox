@@ -2,11 +2,15 @@
 set -eu
 
 # Alpine/OpenRC AnyTLS server with selectable address families.
-CONFIG_DIR="${ANYTLS_CONFIG_DIR:-/etc/anytls}"
+BASE_CONFIG_DIR="${ANYTLS_CONFIG_DIR:-/etc/anytls}"
+BASE_SERVICE_FILE="${ANYTLS_SERVICE_FILE:-/etc/init.d/anytls}"
+BASE_LOG_FILE="${ANYTLS_LOG_FILE:-/var/log/anytls.log}"
+CONFIG_DIR="$BASE_CONFIG_DIR"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-SERVICE_FILE="${ANYTLS_SERVICE_FILE:-/etc/init.d/anytls}"
-LOG_FILE="${ANYTLS_LOG_FILE:-/var/log/anytls.log}"
+SERVICE_FILE="$BASE_SERVICE_FILE"
+LOG_FILE="$BASE_LOG_FILE"
 SERVICE_NAME=anytls
+MODES='v4-v4 v4-auto v6-v4 v6-auto'
 SNI=amd.com
 BINARY_FILE="${ANYTLS_BINARY_FILE:-/usr/local/libexec/anytls/sing-box}"
 
@@ -19,19 +23,21 @@ usage() {
 Alpine AnyTLS 节点脚本（sing-box >= 1.12，OpenRC）
 
 用法：
-  sh anytls-alpine.sh install [--mode v6-auto|v6-v4|v4-v4] [端口] [公网IP]
-  sh anytls-alpine.sh show [公网IP]
-  sh anytls-alpine.sh set-port <端口>
-  sh anytls-alpine.sh status
-  sh anytls-alpine.sh restart
+  sh anytls-alpine.sh install
+  sh anytls-alpine.sh install [--mode 模式] <端口> [公网IP]
+  sh anytls-alpine.sh show [--mode 模式] [公网IP]
+  sh anytls-alpine.sh set-port [--mode 模式] <端口>
+  sh anytls-alpine.sh status [--mode 模式]
+  sh anytls-alpine.sh restart [--mode 模式]
 
-不带参数时进入安装；未给端口时交互输入，范围 1-65535。
+直接运行或执行 install 打开多选菜单。端口范围 1-65535。
 系统要求 Alpine 稳定版 >= 3.19；3.19-3.22 自动下载官方独立二进制。
 旧系统使用固定版本的官方 musl 构建，经 raw.githubusercontent.com 下载并校验 SHA256。
 也可指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256 使用本地二进制。
-v6-auto（默认）：沿用 [::] 监听和系统出口。
-v6-v4：监听本机 IPv6，仅通过 IPv4 出站。
-v4-v4：监听 0.0.0.0，仅通过 IPv4 出站，不要求系统启用 IPv6。
+v4-v4：IPv4 入站，IPv4 出站。
+v4-auto：IPv4 入站，双栈出站。
+v6-v4：IPv6 入站，IPv4 出站。
+v6-auto（默认）：IPv6 入站，双栈出站。
 IPv4 出站需要服务器已有可用的 IPv4 出口，例如公网 IPv4、NAT 或 WARP。
 SNI 固定 amd.com；使用自签证书，客户端须跳过证书校验。
 在主机防火墙和云安全组放行对应地址族的 TCP 入站。
@@ -94,6 +100,13 @@ require_ipv6() {
 
 install_packages() {
     apk add --no-cache ca-certificates curl jq openssl iproute2
+    if [ -z "${ANYTLS_LOCAL_BINARY:-}" ] && sing_box_path >/dev/null 2>&1; then
+        current_version=$(sing_box version 2>/dev/null | awk 'NR == 1 {print $3}')
+        case "$current_version" in
+            ''|*[!0-9.]*) ;;
+            *) if [ "$(apk version -t "$current_version" 1.12.0)" != '<' ]; then return; fi ;;
+        esac
+    fi
     if [ -n "${ANYTLS_LOCAL_BINARY:-}" ] || { [ "$alpine_major" -eq 3 ] && [ "$alpine_minor" -lt 23 ]; }; then
         install_binary
         return
@@ -211,12 +224,12 @@ ipv6_listen_address() {
 }
 
 write_config() {
-    jq -n --arg password "$1" --argjson port "$2" --arg sni "$SNI" \
+    jq -n --argjson users "$1" --argjson port "$2" --arg sni "$SNI" \
         --arg cert "$CONFIG_DIR/server.crt" --arg key "$CONFIG_DIR/server.key" \
         --arg listen "$3" --arg egress "$4" '
         {log:{level:"info",timestamp:true},
          inbounds:[{type:"anytls",tag:"anytls-in",listen:$listen,listen_port:$port,
-           users:[{name:"user",password:$password}],
+           users:$users,
            tls:{enabled:true,server_name:$sni,certificate_path:$cert,key_path:$key}}],
          outbounds:[{type:"direct",tag:"direct"}],route:{final:"direct"}}
         | if $egress == "ipv4" then
@@ -227,7 +240,7 @@ write_config() {
 }
 
 write_service() {
-    cat > "$SERVICE_FILE" <<EOF
+    cat > "$1" <<EOF
 #!/sbin/openrc-run
 name="AnyTLS"
 description="AnyTLS server (sing-box)"
@@ -241,7 +254,7 @@ error_log="$LOG_FILE"
 
 depend() {
     need net
-    after firewall
+    after firewall hk-firewall
 }
 
 start_pre() {
@@ -249,7 +262,71 @@ start_pre() {
     "\$command" check -c "$CONFIG_FILE"
 }
 EOF
-    chmod 755 "$SERVICE_FILE"
+    chmod 755 "$1"
+}
+
+mode_details() {
+    case "$1" in
+        v4-v4)   inbound_family=4; egress=ipv4; mode_label='IPv4 入站 + IPv4 出站'; default_port=8443 ;;
+        v4-auto) inbound_family=4; egress=auto; mode_label='IPv4 入站 + 双栈出站'; default_port=8444 ;;
+        v6-v4)   inbound_family=6; egress=ipv4; mode_label='IPv6 入站 + IPv4 出站'; default_port=8445 ;;
+        v6-auto) inbound_family=6; egress=auto; mode_label='IPv6 入站 + 双栈出站'; default_port=8446 ;;
+        *) die '模式必须为 v4-v4、v4-auto、v6-v4 或 v6-auto' ;;
+    esac
+}
+
+installed_direct_mode() {
+    [ -f "$1/config.json" ] || return 0
+    # Match older direct nodes without adopting custom relay configurations.
+    jq -r '
+        select((.inbounds | length) == 1 and .inbounds[0].type == "anytls")
+        | select((.outbounds | length) == 1 and .outbounds[0].type == "direct"
+            and .route.final == .outbounds[0].tag)
+        | (if (.inbounds[0].listen // "::" | contains(":")) then "v6" else "v4" end)
+          + (if .route.default_domain_resolver.strategy == "ipv4_only"
+             then "-v4" else "-auto" end)
+    ' "$1/config.json" 2>/dev/null || true
+}
+
+select_node() {
+    node_mode=$1
+    suffix=
+    if [ -n "$node_mode" ]; then
+        mode_details "$node_mode"
+        suffix="-$node_mode"
+        if [ -e "$BASE_CONFIG_DIR$suffix" ] || [ -e "$BASE_SERVICE_FILE$suffix" ]; then
+            :
+        elif [ "$(installed_direct_mode "$BASE_CONFIG_DIR")" = "$node_mode" ]; then
+            suffix=
+        elif [ -f "$BASE_SERVICE_FILE-direct" ] &&
+            [ "$(installed_direct_mode "$BASE_CONFIG_DIR-direct")" = "$node_mode" ]; then
+            suffix=-direct
+        elif [ "$node_mode" = v6-auto ] && [ ! -e "$BASE_CONFIG_DIR" ] && [ ! -e "$BASE_SERVICE_FILE" ]; then
+            suffix=
+        fi
+    fi
+    CONFIG_DIR="$BASE_CONFIG_DIR$suffix"
+    CONFIG_FILE="$CONFIG_DIR/config.json"
+    SERVICE_FILE="$BASE_SERVICE_FILE$suffix"
+    LOG_FILE="$BASE_LOG_FILE"
+    if [ -n "$suffix" ]; then LOG_FILE="${BASE_LOG_FILE%.log}$suffix.log"; fi
+    SERVICE_NAME="anytls$suffix"
+}
+
+node_exists() {
+    [ -e "$CONFIG_DIR" ] || [ -e "$SERVICE_FILE" ]
+}
+
+port_reserved() {
+    for existing_config in "$BASE_CONFIG_DIR/config.json" "$BASE_CONFIG_DIR-direct/config.json" \
+        "$BASE_CONFIG_DIR"-v[46]-*/config.json; do
+        [ "$existing_config" != "$CONFIG_FILE" ] && [ -f "$existing_config" ] || continue
+        if jq -e --argjson port "$1" 'any(.inbounds[]?; .listen_port == $port)' \
+            "$existing_config" >/dev/null; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 require_installed() {
@@ -280,7 +357,8 @@ show_node() {
     [ -n "$public_host" ] || public_host=$(public_ip "$inbound_family" || true)
     if ! "validate_ipv$inbound_family" "$public_host"; then
         info "服务配置已保存，端口 $(config_port)，SNI $SNI。"
-        die "请运行 sh $0 show <公网IPv$inbound_family>，IPv6 地址不带方括号"
+        if [ -n "${node_mode:-}" ]; then show_options=" --mode $node_mode"; else show_options=; fi
+        die "请运行 sh $0 show$show_options <公网IPv$inbound_family>，IPv6 地址不带方括号"
     fi
     case "$inbound_family" in
         4) uri_host=$public_host ;;
@@ -289,43 +367,67 @@ show_node() {
     password=$(jq -r '.inbounds[0].users[0].password | @uri' "$CONFIG_FILE")
     printf '\n协议: AnyTLS\n地址: %s\n端口: %s TCP\nSNI: %s\n跳过证书校验: 是（自签证书）\n' \
         "$public_host" "$(config_port)" "$SNI"
-    printf '导入链接（含密码，请妥善保存）：\nanytls://%s@%s:%s?sni=%s&insecure=1#AnyTLS-IPv%s\n' \
-        "$password" "$uri_host" "$(config_port)" "$SNI" "$inbound_family"
+    printf '导入链接（含密码，请妥善保存）：\nanytls://%s@%s:%s?sni=%s&insecure=1#AnyTLS-%s\n' \
+        "$password" "$uri_host" "$(config_port)" "$SNI" "${node_mode:-IPv$inbound_family}"
 }
 
-install_node() {
-    mode=v6-auto
-    if [ "${1:-}" = --mode ]; then
-        [ "$#" -ge 2 ] || die '--mode 需要指定 v6-auto、v6-v4 或 v4-v4'
-        mode=$2
-        shift 2
+port_available() {
+    validate_port "$1" && ! port_reserved "$1" &&
+        { [ "$1" = "$old_port" ] || ! port_in_use "$1"; }
+}
+
+prepare_node() {
+    select_node "$1"
+    new_port=${2:-}
+    public_host=${3:-}
+    old_port=
+    if node_exists; then
+        require_installed
+        [ -f "$SERVICE_FILE" ] || die "服务文件缺失：$SERVICE_FILE"
+        old_port=$(config_port)
+        [ -t 0 ] || die "$mode_label 已安装，请交互运行 install 选择重装或跳过"
+        printf '%s 已安装（TCP %s）。输入 r 重装，直接回车跳过：' "$mode_label" "$old_port"
+        read -r reinstall || return 1
+        case "$reinstall" in
+            r|R) ;;
+            *) info "已跳过 $mode_label"; return 1 ;;
+        esac
     fi
-    [ "$#" -le 2 ] || die '用法：install [--mode 模式] [端口] [公网IP]'
-    case "$mode" in
-        v6-auto) inbound_family=6; listen=::; egress=auto ;;
-        v6-v4) inbound_family=6; egress=ipv4 ;;
-        v4-v4) inbound_family=4; listen=0.0.0.0; egress=ipv4 ;;
-        *) die '模式必须为 v6-auto、v6-v4 或 v4-v4' ;;
-    esac
-    require_root
-    require_alpine
     if [ "$inbound_family" = 6 ]; then require_ipv6; fi
-    [ ! -e "$CONFIG_DIR" ] || die "配置目录已存在，未覆盖：$CONFIG_DIR；可使用 show 查看"
-    [ ! -e "$SERVICE_FILE" ] || die "服务文件已存在，未覆盖：$SERVICE_FILE"
-    new_port=${1:-}
+    info "$mode_label"
     if [ -z "$new_port" ]; then
         [ -t 0 ] || die '非交互环境请指定端口，例如：sh anytls-alpine.sh install 443'
-        printf '请输入 AnyTLS TCP 端口 [1-65535]：'
-        read -r new_port
+        while :; do
+            printf 'TCP 端口 [%s]：' "${old_port:-$default_port}"
+            read -r new_port || return 1
+            new_port=${new_port:-${old_port:-$default_port}}
+            port_available "$new_port" && break
+            info '端口无效、已占用或被其他节点保留，请重新输入。'
+        done
     fi
-    validate_port "$new_port" || die '端口必须是 1-65535 的整数，且不能带前导零'
-    public_host=${2:-}
+    port_available "$new_port" || die "端口无效、已占用或被其他节点保留：$new_port"
+    if [ -z "$public_host" ] && [ -t 0 ]; then
+        saved_host=
+        if [ -r "$CONFIG_DIR/public-ipv$inbound_family" ]; then
+            saved_host=$(cat "$CONFIG_DIR/public-ipv$inbound_family") || return 1
+        fi
+        while :; do
+            printf '入口 IPv%s [%s]：' "$inbound_family" "${saved_host:-自动检测}"
+            read -r public_host || return 1
+            public_host=${public_host:-$saved_host}
+            if [ -z "$public_host" ] || "validate_ipv$inbound_family" "$public_host"; then break; fi
+            info "请输入有效的 IPv$inbound_family 地址，IPv6 地址不带方括号。"
+        done
+    fi
     [ -z "$public_host" ] || "validate_ipv$inbound_family" "$public_host" ||
         die "请提供 IPv$inbound_family 地址，IPv6 地址不带方括号"
-    install_packages
-    ! port_in_use "$new_port" || die "TCP 端口已被占用：$new_port"
+}
+
+apply_node() (
+    port_available "$new_port" || die "TCP 端口不可用：$new_port"
     [ -n "$public_host" ] || public_host=$(public_ip "$inbound_family" || true)
-    if [ "$mode" = v6-v4 ]; then
+    listen=0.0.0.0
+    if [ "$inbound_family" = 6 ]; then
         listen=$(ipv6_listen_address "$public_host" | awk '
             $3 == "inet6" && $0 !~ / (tentative|dadfailed|deprecated)( |$)/ {
                 split($4, address, "/"); print address[1]; exit
@@ -334,27 +436,185 @@ install_node() {
         [ -n "$public_host" ] || public_host=$listen
     fi
     umask 077
-    mkdir -m 700 "$CONFIG_DIR"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -keyout "$CONFIG_DIR/server.key" -out "$CONFIG_DIR/server.crt" \
-        -days 3650 -subj "/CN=$SNI" -addext "subjectAltName=DNS:$SNI" >/dev/null 2>&1
-    password=$(openssl rand -hex 24)
-    write_config "$password" "$new_port" "$listen" "$egress" > "$CONFIG_FILE"
-    if [ -n "$public_host" ]; then
-        printf '%s\n' "$public_host" > "$CONFIG_DIR/public-ipv$inbound_family"
+    work_dir=$(mktemp -d "$CONFIG_DIR.install.XXXXXX")
+    was_running=no
+    deployed=no
+    start_attempted=no
+    finish_install() {
+        result=$?
+        trap - EXIT
+        set +e
+        restore_failed=no
+        if [ "$result" -ne 0 ]; then
+            if [ "$start_attempted" = yes ]; then rc-service "$SERVICE_NAME" stop >/dev/null 2>&1; fi
+            if [ "$deployed" = yes ]; then
+                if [ -z "$old_port" ]; then rc-update del "$SERVICE_NAME" default >/dev/null 2>&1; fi
+                rm -rf "$CONFIG_DIR"
+                rm -f "$SERVICE_FILE"
+            fi
+            if [ -d "$work_dir/previous" ]; then
+                mv "$work_dir/previous" "$CONFIG_DIR" || restore_failed=yes
+                cp -p "$work_dir/previous-service" "$SERVICE_FILE" || restore_failed=yes
+            fi
+            if [ "$was_running" = yes ]; then
+                rc-service "$SERVICE_NAME" start || restore_failed=yes
+            fi
+            if [ "$restore_failed" = yes ]; then
+                printf '[错误] 恢复旧节点失败，备份保存在 %s\n' "$work_dir" >&2
+                exit "$result"
+            elif [ -n "$old_port" ]; then
+                info "已保留或恢复 $mode_label 的原配置"
+            fi
+        fi
+        rm -rf "$work_dir"
+        exit "$result"
+    }
+    trap finish_install EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir -m 700 "$work_dir/new"
+    if [ -n "$old_port" ]; then
+        cp -pR "$CONFIG_DIR/." "$work_dir/new/"
+        cp -p "$SERVICE_FILE" "$work_dir/previous-service"
+        node_users=$(jq -ce '.inbounds[0].users | select(length > 0)' "$CONFIG_FILE")
+        cert_path=$(jq -er '.inbounds[0].tls.certificate_path' "$CONFIG_FILE")
+        key_path=$(jq -er '.inbounds[0].tls.key_path' "$CONFIG_FILE")
+        rm -f "$work_dir/new/server.crt" "$work_dir/new/server.key"
+        cp "$cert_path" "$work_dir/new/server.crt"
+        cp "$key_path" "$work_dir/new/server.key"
+    else
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout "$work_dir/new/server.key" -out "$work_dir/new/server.crt" \
+            -days 3650 -subj "/CN=$SNI" -addext "subjectAltName=DNS:$SNI" >/dev/null 2>&1
+        password=$(openssl rand -hex 24)
+        node_users=$(jq -cn --arg password "$password" '[{name:"user",password:$password}]')
     fi
+    write_config "$node_users" "$new_port" "$listen" "$egress" > "$work_dir/new/config.json"
+    if [ -n "$public_host" ]; then
+        printf '%s\n' "$public_host" > "$work_dir/new/public-ipv$inbound_family"
+    fi
+    jq --arg certdir "$work_dir/new" '
+        .inbounds[0].tls.certificate_path = ($certdir + "/server.crt")
+        | .inbounds[0].tls.key_path = ($certdir + "/server.key")
+    ' "$work_dir/new/config.json" > "$work_dir/check.json"
+    sing_box check -c "$work_dir/check.json"
+    write_service "$work_dir/new-service"
+    if [ -n "$old_port" ]; then
+        if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then
+            was_running=yes
+            rc-service "$SERVICE_NAME" stop
+        fi
+        ! port_in_use "$new_port" || die "TCP 端口仍被占用：$new_port"
+        mv "$CONFIG_DIR" "$work_dir/previous"
+    fi
+    deployed=yes
+    mv "$work_dir/new" "$CONFIG_DIR"
+    mv -f "$work_dir/new-service" "$SERVICE_FILE"
     sing_box check -c "$CONFIG_FILE"
-    write_service
-    rc-update add "$SERVICE_NAME" default
     # Older OpenRC needs its dependency cache built before the first service start.
     rc-update -u
+    start_attempted=yes
     rc-service "$SERVICE_NAME" start || die "启动失败，请查看 $LOG_FILE"
     sleep 1
-    rc-service "$SERVICE_NAME" status >/dev/null || die "服务异常，请查看 $LOG_FILE"
+    rc-service "$SERVICE_NAME" status >/dev/null && port_in_use "$new_port" ||
+        die "服务未监听 TCP $new_port，请查看 $LOG_FILE"
+    rc-update add "$SERVICE_NAME" default
     info "安装完成，已设置开机自启。请在主机防火墙和云安全组放行 IPv$inbound_family TCP $new_port。"
     info "日志：$LOG_FILE；配置：$CONFIG_FILE"
-    show_node
+    if [ -n "$public_host" ]; then
+        show_node "$public_host"
+    else
+        info "无法自动确定入口 IP，可以运行 show --mode $node_mode <公网IP> 生成导入链接。"
+    fi
+)
+
+selection_menu() {
+    selected=
+    while :; do
+        index=0
+        for menu_mode in $MODES; do
+            index=$((index + 1))
+            select_node "$menu_mode"
+            marker=' '
+            case "$selected" in *"$index"*) marker=x ;; esac
+            installed=
+            if node_exists; then
+                installed='（已有配置）'
+                if [ -r "$CONFIG_FILE" ] && detected_port=$(config_port 2>/dev/null); then
+                    installed="（已安装 TCP $detected_port）"
+                fi
+            fi
+            printf '  [%s] %s. %s%s\n' "$marker" "$index" "$mode_label" "$installed"
+        done
+        printf '输入编号勾选或取消（如 1 3），a 全选，回车安装，q 退出：'
+        read -r choice || return 1
+        case "$choice" in
+            q|Q) return 1 ;;
+            a|A) selected=1234 ;;
+            '') [ -n "$selected" ] && return 0 ;;
+            *)
+                numbers=$(printf '%s' "$choice" | tr -d '[:space:],')
+                case "$numbers" in
+                    ''|*[!1-4]*) info '请输入 1 至 4 的编号、a 或 q。'; continue ;;
+                esac
+                for index in 1 2 3 4; do
+                    case "$numbers" in *"$index"*) ;; *) continue ;; esac
+                    case "$selected" in
+                        *"$index"*) selected=$(printf '%s' "$selected" | tr -d "$index") ;;
+                        *) selected="$selected$index" ;;
+                    esac
+                done
+                ;;
+        esac
+    done
 }
+
+install_node() (
+    chosen_mode=$1
+    shift
+    require_root
+    require_alpine
+    if [ -z "$chosen_mode" ] && [ "$#" -eq 0 ]; then
+        [ -t 0 ] || die '多选菜单需要终端；也可以用 install --mode 模式 端口'
+        selection_menu || exit 0
+        set --
+        index=0
+        for menu_mode in $MODES; do
+            index=$((index + 1))
+            case "$selected" in *"$index"*) set -- "$@" "$menu_mode" ;; esac
+        done
+    else
+        [ "$#" -le 2 ] || die '用法：install [--mode 模式] <端口> [公网IP]'
+        single_port=${1:-}
+        single_host=${2:-}
+        set -- "${chosen_mode:-v6-auto}"
+    fi
+    lock_dir="$BASE_CONFIG_DIR.lock"
+    mkdir -m 700 "$lock_dir" || die "另一个安装或改端口命令正在运行：$lock_dir"
+    trap 'rm -f "$lock_dir/packages-ready"; rmdir "$lock_dir"' EXIT
+    trap 'exit 1' HUP INT TERM
+    result=0
+    for requested_mode do
+        # Keep each node independent when another selected node fails.
+        set +e
+        (
+            set -e
+            if prepare_node "$requested_mode" "${single_port:-}" "${single_host:-}"; then
+                if [ ! -f "$lock_dir/packages-ready" ]; then
+                    install_packages
+                    touch "$lock_dir/packages-ready"
+                fi
+                apply_node
+            fi
+        )
+        node_result=$?
+        set -e
+        if [ "$node_result" -ne 0 ]; then
+            info "$requested_mode 安装失败"
+            result=1
+        fi
+    done
+    exit "$result"
+)
 
 set_port() (
     require_installed
@@ -364,11 +624,15 @@ set_port() (
         show_node
         exit
     fi
-    ! port_in_use "$new_port" || die "TCP 端口已被占用：$new_port"
     umask 077
-    work_dir=$(mktemp -d "$CONFIG_DIR/.port-change.XXXXXX")
-    trap 'rm -rf "$work_dir"' EXIT
+    lock_dir="$BASE_CONFIG_DIR.lock"
+    mkdir -m 700 "$lock_dir" || die "另一个安装或改端口命令正在运行：$lock_dir"
+    work_dir=
+    trap 'if [ -n "$work_dir" ]; then rm -rf "$work_dir"; fi; rmdir "$lock_dir"' EXIT
     trap 'exit 1' HUP INT TERM
+    ! port_in_use "$new_port" && ! port_reserved "$new_port" ||
+        die "TCP 端口已占用或被其他节点保留：$new_port"
+    work_dir=$(mktemp -d "$CONFIG_DIR/.port-change.XXXXXX")
     cp -p "$CONFIG_FILE" "$work_dir/previous.json"
     jq --argjson port "$new_port" '.inbounds[0].listen_port = $port' "$CONFIG_FILE" > "$work_dir/config.json"
     sing_box check -c "$work_dir/config.json"
@@ -386,11 +650,36 @@ set_port() (
 main() {
     action=${1:-install}
     [ "$#" -eq 0 ] || shift
+    requested_mode=
+    case "$action:${1:-}" in
+        install:--mode|show:--mode|set-port:--mode|status:--mode|restart:--mode)
+            [ "$#" -ge 2 ] || die '--mode 需要指定节点模式'
+            requested_mode=$2
+            mode_details "$requested_mode"
+            shift 2
+            ;;
+    esac
     case "$action" in
-        install) install_node "$@" ;;
-        show) [ "$#" -le 1 ] || die '用法：show [公网IP]'; show_node "$@" ;;
-        set-port) [ "$#" -eq 1 ] || die '用法：set-port <端口>'; set_port "$1" ;;
-        status|restart) [ "$#" -eq 0 ] || die '此命令不接受参数'; require_installed; rc-service "$SERVICE_NAME" "$action" ;;
+        install) install_node "$requested_mode" "$@" ;;
+        show|set-port|status|restart)
+            require_root
+            select_node "$requested_mode"
+            if [ -z "$requested_mode" ] && ! node_exists; then
+                found_mode=
+                for candidate in $MODES; do
+                    select_node "$candidate"
+                    [ -r "$CONFIG_FILE" ] || continue
+                    [ -z "$found_mode" ] || die '检测到多个节点，请使用 --mode 指定模式'
+                    found_mode=$candidate
+                done
+                select_node "$found_mode"
+            fi
+            case "$action" in
+                show) [ "$#" -le 1 ] || die '用法：show [--mode 模式] [公网IP]'; show_node "$@" ;;
+                set-port) [ "$#" -eq 1 ] || die '用法：set-port [--mode 模式] <端口>'; set_port "$1" ;;
+                status|restart) [ "$#" -eq 0 ] || die '请使用 --mode 指定模式'; require_installed; rc-service "$SERVICE_NAME" "$action" ;;
+            esac
+            ;;
         -h|--help|help) usage ;;
         *) usage; exit 1 ;;
     esac

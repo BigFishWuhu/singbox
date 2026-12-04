@@ -11,20 +11,23 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/BigFishWuhu/singbox/main
 ## Alpine AnyTLS 一键安装
 
 适用于 Alpine Linux 3.19 及以上、OpenRC。
-以 root 执行以下命令，`8443` 可替换为需要的 TCP 端口：
+在 Alpine 服务器的终端中以 root 执行以下一键命令，下载脚本并打开多选菜单。
 
 ```sh
-wget -O anytls-alpine.sh https://raw.githubusercontent.com/BigFishWuhu/singbox/main/anytls-alpine.sh && sh anytls-alpine.sh install 8443
+wget -O anytls-alpine.sh https://raw.githubusercontent.com/BigFishWuhu/singbox/main/anytls-alpine.sh \
+  && sh anytls-alpine.sh install
 ```
 
-也可以省略 `8443`，安装时交互输入端口。安装完成后自动输出 `anytls://` 导入链接，
-并设置 OpenRC 开机自启。SNI 固定为 `amd.com`，使用自签证书，客户端须开启跳过证书校验。
+输入编号勾选或取消，输入 `a` 全选，直接回车安装已选节点。每种模式可单独设置端口，已有节点可重装或跳过。
+安装完成后输出 `anytls://` 导入链接，并设置 OpenRC 开机自启。SNI 固定为 `amd.com`，使用自签证书，客户端须开启跳过证书校验。
 
-脚本默认使用 IPv6 入口和现有系统出口。服务器已有可用的 IPv4 出口时，可以指定仅 IPv4 出站：
+也可以指定单个模式和端口直接安装。
 
 ```sh
-sh anytls-alpine.sh install --mode v6-v4 8443  # IPv6 入站，IPv4 出站
-sh anytls-alpine.sh install --mode v4-v4 9443  # IPv4 入站，IPv4 出站
+sh anytls-alpine.sh install --mode v4-v4   8443  # IPv4 入站，IPv4 出站
+sh anytls-alpine.sh install --mode v4-auto 8444  # IPv4 入站，双栈出站
+sh anytls-alpine.sh install --mode v6-v4   8445  # IPv6 入站，IPv4 出站
+sh anytls-alpine.sh install --mode v6-auto 8446  # IPv6 入站，双栈出站
 ```
 
 请在主机防火墙和云安全组放行对应地址族的 TCP 端口。IPv4 NAT 入口还需映射端口。

@@ -2,9 +2,12 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-test_dir=$(mktemp -d)
-trap 'rm -rf "$test_dir"' EXIT
-trap 'exit 1' HUP INT TERM
+if [ "${1:-}" != --interactive ]; then
+    test_dir=$(mktemp -d)
+    trap 'rm -rf "$test_dir"' EXIT
+    trap 'exit 1' HUP INT TERM
+    export test_dir
+fi
 export ANYTLS_CONFIG_DIR="$test_dir/config"
 export ANYTLS_SERVICE_FILE="$test_dir/anytls"
 export ANYTLS_LOG_FILE="$test_dir/anytls.log"
@@ -39,7 +42,7 @@ require_root() { :; }
 require_alpine() { :; }
 require_ipv6() { [ "${ipv6_disabled:-no}" = no ] || die 'IPv6 已关闭'; }
 install_packages() { :; }
-port_in_use() { [ "$1" = 8444 ]; }
+port_in_use() { [ "$1" = 8444 ] || grep -Fqx "$1" "$test_dir/bin/"*.port 2>/dev/null; }
 public_ip() {
     case "$1" in
         4) printf '198.51.100.42\n' ;;
@@ -49,7 +52,7 @@ public_ip() {
 ipv6_listen_address() { printf '2: eth0    inet6 2001:db8::1234/64 scope global\n'; }
 sing_box() { :; }
 sing_box_path() { printf '/mock/sing-box\n'; }
-mkdir "$test_dir/bin"
+mkdir -p "$test_dir/bin"
 export PATH="$test_dir/bin:$PATH"
 cat > "$test_dir/bin/rc-update" <<'EOF'
 #!/bin/sh
@@ -57,19 +60,30 @@ exit 0
 EOF
 cat > "$test_dir/bin/rc-service" <<'EOF'
 #!/bin/sh
-if [ "${fail_new_port:-no}" = yes ] &&
-    [ "$(jq -r '.inbounds[0].listen_port' "$ANYTLS_CONFIG_DIR/config.json")" = 9444 ]; then
-    exit 1
-fi
-exit 0
+conf="$ANYTLS_CONFIG_DIR${1#anytls}/config.json"
+state="$test_dir/bin/$1.port"
+case "$2" in
+    start|restart)
+        port=$(jq -r '.inbounds[0].listen_port' "$conf")
+        [ "${fail_new_port:-no}:$port" != yes:9444 ] && [ "${fail_new_port:-no}:$port" != yes:9451 ] || exit 1
+        printf '%s\n' "$port" > "$state" ;;
+    stop) rm -f "$state" ;;
+    status) test -f "$state" ;;
+    *) exit 1 ;;
+esac
 EOF
 chmod +x "$test_dir/bin/rc-update" "$test_dir/bin/rc-service"
 sleep() { :; }
 
-if (install_node 8444 >/dev/null 2>&1); then die '应拒绝占用的端口'; fi
+if [ "${1:-}" = --interactive ]; then
+    main install
+    exit
+fi
+
+if (main install 8444 >/dev/null 2>&1); then die '应拒绝占用的端口'; fi
 [ ! -e "$CONFIG_DIR" ]
-install_node 8443 > "$test_dir/install-output"
-jq -e '.inbounds[0] | .type == "anytls" and .listen == "::" and .listen_port == 8443 and
+main install 8443 > "$test_dir/install-output"
+jq -e '.inbounds[0] | .type == "anytls" and .listen == "2001:db8::1234" and .listen_port == 8443 and
     .tls.server_name == "amd.com" and (.users[0].password | test("^[a-f0-9]{48}$"))' "$CONFIG_FILE" >/dev/null
 [ "$(stat -c %a "$CONFIG_DIR")" = 700 ]
 [ "$(stat -c %a "$CONFIG_FILE")" = 600 ]
@@ -81,7 +95,7 @@ grep -Fq '@[2001:db8::1234]:8443?sni=amd.com&insecure=1#' "$test_dir/install-out
 sh -n "$SERVICE_FILE"
 
 cp "$CONFIG_FILE" "$test_dir/original.json"
-if (install_node 9443 >/dev/null 2>&1); then die '应保护已有配置'; fi
+if (main install 9443 >/dev/null 2>&1); then die '应保护已有配置'; fi
 cmp "$test_dir/original.json" "$CONFIG_FILE"
 set_port 9443 > "$test_dir/change-output"
 [ "$(config_port)" = 9443 ]
@@ -93,26 +107,75 @@ if (set_port 9444 >/dev/null 2>&1); then die '应报告重启失败'; fi
 show_node ::1 > "$test_dir/show-output"
 grep -Fq '@[::1]:9443?' "$test_dir/show-output"
 
-for mode in v6-v4 v4-v4; do
-    CONFIG_DIR="$test_dir/$mode"
-    CONFIG_FILE="$CONFIG_DIR/config.json"
-    SERVICE_FILE="$test_dir/$mode.init"
+for mode in v6-v4 v4-v4 v4-auto; do
     case "$mode" in
-        v6-v4) listen=2001:db8::1234; expected_uri='@[2001:db8::1234]:9443?' ;;
-        v4-v4) listen=0.0.0.0; expected_uri='@198.51.100.42:9443?'; ipv6_disabled=yes ;;
+        v6-v4) port=9445; listen=2001:db8::1234; expected_host='[2001:db8::1234]' ;;
+        v4-v4) port=9446; listen=0.0.0.0; expected_host=198.51.100.42; ipv6_disabled=yes ;;
+        v4-auto) port=9447; listen=0.0.0.0; expected_host=198.51.100.42 ;;
     esac
-    expected_listen=$listen
-    main install --mode "$mode" 9443 > "$test_dir/install-output"
-    jq -e --arg listen "$expected_listen" '.inbounds[0].listen == $listen and
-        .route.default_domain_resolver.strategy == "ipv4_only" and
-        any(.route.rules[]; .ip_version == 6 and .action == "reject")' "$CONFIG_FILE" >/dev/null
-    grep -Fq "$expected_uri" "$test_dir/install-output"
+    main install --mode "$mode" "$port" > "$test_dir/install-output"
+    jq -e --arg listen "$listen" --arg mode "$mode" '
+        .inbounds[0].listen == $listen and .route.final == "direct" and
+        (if $mode == "v4-auto" then .route.rules == null and .dns == null
+         else .route.default_domain_resolver.strategy == "ipv4_only" and
+            any(.route.rules[]; .ip_version == 6 and .action == "reject") end)
+    ' "$BASE_CONFIG_DIR-$mode/config.json" >/dev/null
+    grep -Fq "@$expected_host:$port?" "$test_dir/install-output"
 done
-if (main show 2001:db8::1 >/dev/null 2>&1); then die 'IPv4 入站应拒绝 IPv6 导入地址'; fi
-main show 203.0.113.255 > "$test_dir/show-output"
-grep -Fq '@203.0.113.255:9443?' "$test_dir/show-output"
+if (main show --mode v4-v4 2001:db8::1 >/dev/null 2>&1); then die 'IPv4 入站应拒绝 IPv6 导入地址'; fi
+main show --mode v4-v4 203.0.113.255 > "$test_dir/show-output"
+grep -Fq '@203.0.113.255:9446?' "$test_dir/show-output"
 for host in 192.0.2.256 192.0.02.1 192.0.2 192.0.2.1.2; do
     if validate_ipv4 "$host"; then die "错误接受 IPv4：$host"; fi
 done
 
-printf 'AnyTLS validation, address families, certificate, configuration and rollback checks passed\n'
+if script --version 2>/dev/null | grep -Fq util-linux; then
+    # Exercise the actual terminal menu. The package and OpenRC mocks stay in place.
+    mkdir "$test_dir/batch"
+    printf 'a\n\n18443\n\n18444\n\n18445\n\n18446\n\n' |
+        env test_dir="$test_dir/batch" script -qefc 'sh tests/anytls-alpine.sh --interactive' /dev/null > "$test_dir/batch-output"
+    [ "$(grep -c 'anytls://' "$test_dir/batch-output")" -eq 4 ]
+    [ "$(cat "$test_dir/batch/bin/anytls.port")" = 18446 ]
+    cp "$BASE_CONFIG_DIR-v4-v4/config.json" "$test_dir/skip.json"
+    cp "$BASE_CONFIG_DIR-v4-auto/config.json" "$test_dir/reinstall.json"
+    cp "$BASE_CONFIG_DIR/config.json" "$test_dir/legacy.json"
+    printf '1 2 4\n4\n\n\nr\n9450\n\n' |
+        script -qefc 'sh tests/anytls-alpine.sh --interactive' /dev/null > "$test_dir/menu-output"
+    grep -Fq '[x] 2.' "$test_dir/menu-output"
+    cmp "$test_dir/skip.json" "$BASE_CONFIG_DIR-v4-v4/config.json"
+    cmp "$test_dir/legacy.json" "$BASE_CONFIG_DIR/config.json"
+    jq -e --slurpfile old "$test_dir/reinstall.json" '
+        .inbounds[0].listen_port == 9450 and .inbounds[0].users == $old[0].inbounds[0].users
+    ' "$BASE_CONFIG_DIR-v4-auto/config.json" >/dev/null
+    cp "$BASE_CONFIG_DIR-v4-auto/config.json" "$test_dir/working.json"
+    if printf '2\n\nr\n9444\n9451\n\n' |
+        env fail_new_port=yes script -qefc 'sh tests/anytls-alpine.sh --interactive' /dev/null > "$test_dir/rollback-output"; then
+        die '应在重装启动失败时返回错误'
+    fi
+    cmp "$test_dir/working.json" "$BASE_CONFIG_DIR-v4-auto/config.json"
+    [ "$(cat "$test_dir/bin/anytls-v4-auto.port")" = 9450 ]
+
+    # The separately deployed direct service used the relay's certificate files.
+    legacy_dir="$test_dir/legacy-layout"
+    mkdir -p "$legacy_dir/config" "$legacy_dir/config-direct" "$legacy_dir/bin"
+    cp "$BASE_CONFIG_DIR/server.crt" "$BASE_CONFIG_DIR/server.key" "$legacy_dir/config/"
+    cp "$BASE_SERVICE_FILE" "$legacy_dir/anytls-direct"
+    jq --arg dir "$legacy_dir/config" '
+        .inbounds[0].tls.certificate_path = ($dir + "/server.crt")
+        | .inbounds[0].tls.key_path = ($dir + "/server.key")
+        | .inbounds[0].listen_port = 9443
+    ' "$BASE_CONFIG_DIR/config.json" > "$legacy_dir/config-direct/config.json"
+    jq '.inbounds[0].listen_port = 8443 | .route.final = "sg"
+        | .outbounds = [{type:"anytls",tag:"sg"}]' "$legacy_dir/config-direct/config.json" \
+        > "$legacy_dir/config/config.json"
+    cp "$legacy_dir/config/config.json" "$legacy_dir/relay.json"
+    printf '9443\n' > "$legacy_dir/bin/anytls-direct.port"
+    printf '4\n\nr\n\n\n' |
+        env test_dir="$legacy_dir" script -qefc 'sh tests/anytls-alpine.sh --interactive' /dev/null > "$test_dir/direct-output"
+    grep -Fq '已安装 TCP 9443' "$test_dir/direct-output"
+    cmp "$legacy_dir/relay.json" "$legacy_dir/config/config.json"
+    cmp "$legacy_dir/config/server.crt" "$legacy_dir/config-direct/server.crt"
+    [ "$(cat "$legacy_dir/bin/anytls-direct.port")" = 9443 ]
+fi
+
+printf 'AnyTLS address families, certificate, configuration, menu and rollback checks passed\n'

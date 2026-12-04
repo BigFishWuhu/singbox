@@ -6,23 +6,30 @@ Alpine 3.19–3.22（x86_64/aarch64）使用固定版本 sing-box 1.14.7 的官�
 本仓库的 `assets/` 保存未修改的官方发布压缩包，优先通过支持 IPv6 的 `raw.githubusercontent.com`
 下载，失败后才尝试官方 Releases 地址；安装时无需访问 GitHub API。
 脚本使用内置的官方 SHA256 校验压缩包后，安装至 `/usr/local/libexec/anytls/sing-box`，不混用新版 Alpine 软件包。
-脚本自动生成随机密码和 `amd.com` 自签证书，并设置 `anytls` OpenRC 服务开机自启。
+脚本为各节点生成独立的密码和 `amd.com` 自签证书，并设置 OpenRC 开机自启。
 
-以 root 在脚本所在目录执行，端口可选 1–65535：
+以 root 在脚本所在目录执行 `sh anytls-alpine.sh install`，也可以直接运行 `sh anytls-alpine.sh` 打开菜单。
+输入编号勾选或取消，支持一次输入多个编号，例如 `1 3`。输入 `a` 全选，回车确认，输入 `q` 退出。
+每个节点的 TCP 端口可以选 1–65535，各节点使用不同端口。已有节点提示输入 `r` 重装，直接回车跳过。重装默认保留原端口、密码和证书，启动失败会恢复旧配置。
+
+也可以直接指定模式和端口安装单个节点。省略 `--mode` 时默认安装 `v6-auto`。
 
 ```sh
-sh anytls-alpine.sh install 443
-sh anytls-alpine.sh install --mode v6-v4 8443
-sh anytls-alpine.sh install --mode v4-v4 9443
+sh anytls-alpine.sh install --mode v4-v4   8443
+sh anytls-alpine.sh install --mode v4-auto 8444
+sh anytls-alpine.sh install --mode v6-v4   8445
+sh anytls-alpine.sh install --mode v6-auto 8446
 ```
 
 | 模式 | 入站 | 出站 |
 | --- | --- | --- |
-| `v6-auto`（默认） | 监听 `[::]`，生成 IPv6 链接 | 使用现有系统路由 |
-| `v6-v4` | 绑定本机全局 IPv6 地址 | 仅 IPv4 |
 | `v4-v4` | 监听 `0.0.0.0`，无需启用 IPv6 | 仅 IPv4 |
+| `v4-auto` | 监听 `0.0.0.0` | 双栈，使用系统出口 |
+| `v6-v4` | 绑定本机全局 IPv6 地址 | 仅 IPv4 |
+| `v6-auto` | 绑定本机全局 IPv6 地址 | 双栈，使用系统出口 |
 
 仅 IPv4 出站的模式使用 IPv4 解析结果，并拒绝 IPv6 目标。服务器需要已有可用的 IPv4 出口，例如原生公网 IPv4、NAT 或本机 WARP。
+双栈模式沿用服务器现有网络，实际访问 IPv4 和 IPv6 目标分别需要可用的出口。
 
 3.19–3.22 若连 `raw.githubusercontent.com` 也无法访问，
 可在能下载的电脑上获取 sing-box 官方发布的对应架构 **Linux musl 压缩包**
@@ -39,7 +46,7 @@ sh anytls-alpine.sh install 8443
 这里填写的是解压后可执行文件的 SHA256。脚本会验证校验值、可执行性及最低版本后再安装。
 请使用更新后的脚本，不要仅删除旧脚本的系统版本检查。
 
-不传端口会提示输入。自动探测失败或需要指定入口地址时，手动传入实际公网 IP（IPv6 不加方括号）：
+在菜单中可为每个节点输入客户端使用的公网入口地址，直接回车可使用提示的地址或自动探测。命令行也可传入地址（IPv6 不加方括号）。
 
 ```sh
 sh anytls-alpine.sh install 8443 2001:db8::1234
@@ -56,18 +63,18 @@ sh anytls-alpine.sh install --mode v4-v4 9443 203.0.113.42
 主机防火墙与云安全组需放行所选地址族的 TCP 入站。防火墙由服务器管理员配置。
 
 ```sh
-sh anytls-alpine.sh show                  # 查看节点链接
-sh anytls-alpine.sh show 2001:db8::1234   # 临时用指定地址输出链接
-sh anytls-alpine.sh set-port 9443         # 修改端口，失败恢复原配置
-sh anytls-alpine.sh status
-sh anytls-alpine.sh restart
-tail -n 50 /var/log/anytls.log
+sh anytls-alpine.sh show --mode v4-auto
+sh anytls-alpine.sh show --mode v6-v4 2001:db8::1234
+sh anytls-alpine.sh set-port --mode v6-v4 9443
+sh anytls-alpine.sh status --mode v6-v4
+sh anytls-alpine.sh restart --mode v6-v4
+tail -n 50 /var/log/anytls-v6-v4.log
 ```
 
-配置、证书及入口地址保存在 `/etc/anytls/`。用 `show 新IP` 可以临时生成新链接。要持久更新链接地址，以 root 修改相应的 `/etc/anytls/public-ipv6` 或 `/etc/anytls/public-ipv4`。
-`v6-v4` 绑定具体的本机 IPv6 地址，若网卡地址变更，也要更新配置中的 `listen` 并重启服务。
-重复安装不会覆盖已有目录或服务。
-安装失败后保留现场供排查；确认不需保留后再自行移走残留配置和服务文件重试。
+节点各有自己的配置和服务，例如 `/etc/anytls-v6-v4/` 和 `anytls-v6-v4`。旧版脚本在 `/etc/anytls/` 安装的直出节点会按配置识别并复用原路径。首次安装 `v6-auto` 时，如果原路径可用，也使用 `/etc/anytls/`。
+菜单也识别此前使用 `anytls-direct` 服务安装的直出节点。省略管理命令的 `--mode` 时，优先操作 `/etc/anytls/` 里的原节点。原路径没有节点时，可对唯一已安装的节点省略模式。
+要持久更新导入链接地址，可修改对应配置目录的 `public-ipv6` 或 `public-ipv4`。
+IPv6 入站模式绑定具体的本机 IPv6 地址。网卡地址变更后，可用菜单重装并更新入口地址。
 
 参考：[sing-box AnyTLS 入站](https://sing-box.sagernet.org/configuration/inbound/anytls/)、
 [TLS 配置](https://sing-box.sagernet.org/configuration/shared/tls/)、
