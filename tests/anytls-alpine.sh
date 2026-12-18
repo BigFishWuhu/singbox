@@ -39,7 +39,7 @@ done
 # Mock only host/package/service boundaries; use real jq, certificate generation,
 # filesystem writes and the same generated OpenRC service as a real install.
 require_root() { :; }
-require_alpine() { :; }
+require_platform() { OS_FAMILY=alpine; INIT_FAMILY=openrc; :; }
 require_ipv6() { [ "${ipv6_disabled:-no}" = no ] || die 'IPv6 已关闭'; }
 install_packages() { :; }
 port_in_use() { [ "$1" = 8444 ] || grep -Fqx "$1" "$test_dir/bin/"*.port 2>/dev/null; }
@@ -95,6 +95,7 @@ grep -Fq '@[2001:db8::1234]:8443?sni=amd.com&insecure=1#' "$test_dir/install-out
 sh -n "$SERVICE_FILE"
 
 cp "$CONFIG_FILE" "$test_dir/original.json"
+[ "$(installed_direct_mode "$CONFIG_DIR")" = v6-auto ]
 if (main install 9443 >/dev/null 2>&1); then die '应保护已有配置'; fi
 cmp "$test_dir/original.json" "$CONFIG_FILE"
 set_port 9443 > "$test_dir/change-output"
@@ -107,9 +108,10 @@ if (set_port 9444 >/dev/null 2>&1); then die '应报告重启失败'; fi
 show_node ::1 > "$test_dir/show-output"
 grep -Fq '@[::1]:9443?' "$test_dir/show-output"
 
-for mode in v6-v4 v4-v4 v4-auto; do
+for mode in v6-v4 v6-prefer6 v4-v4 v4-auto; do
     case "$mode" in
         v6-v4) port=9445; listen=2001:db8::1234; expected_host='[2001:db8::1234]' ;;
+        v6-prefer6) port=9448; listen=2001:db8::1234; expected_host='[2001:db8::1234]' ;;
         v4-v4) port=9446; listen=0.0.0.0; expected_host=198.51.100.42; ipv6_disabled=yes ;;
         v4-auto) port=9447; listen=0.0.0.0; expected_host=198.51.100.42 ;;
     esac
@@ -117,11 +119,27 @@ for mode in v6-v4 v4-v4 v4-auto; do
     jq -e --arg listen "$listen" --arg mode "$mode" '
         .inbounds[0].listen == $listen and .route.final == "direct" and
         (if $mode == "v4-auto" then .route.rules == null and .dns == null
+         elif $mode == "v6-prefer6" then
+            .dns.servers == [{type:"local",tag:"system"}] and
+            .route.default_domain_resolver == {server:"system",strategy:"prefer_ipv6"} and
+            .route.rules == null and .outbounds[0].fallback_delay == "300ms"
          else .route.default_domain_resolver.strategy == "ipv4_only" and
             any(.route.rules[]; .ip_version == 6 and .action == "reject") end)
     ' "$BASE_CONFIG_DIR-$mode/config.json" >/dev/null
+    [ "$(installed_direct_mode "$BASE_CONFIG_DIR-$mode")" = "$mode" ]
     grep -Fq "@$expected_host:$port?" "$test_dir/install-output"
 done
+# An existing prefer-IPv6 node may live at the unsuffixed path, as on hk.
+(
+    BASE_CONFIG_DIR="$test_dir/prefer6/config"
+    BASE_SERVICE_FILE="$test_dir/prefer6/anytls"
+    mkdir -p "$BASE_CONFIG_DIR"
+    cp "$test_dir/config-v6-prefer6/config.json" "$BASE_CONFIG_DIR/config.json"
+    select_node v6-prefer6
+    [ "$SERVICE_NAME" = anytls ] && [ "$(config_port)" = 9448 ] || die '未识别旧路径的 IPv6 优先节点'
+    select_node v6-auto
+    [ "$SERVICE_NAME" = anytls-v6-auto ]
+)
 if (main show --mode v4-v4 2001:db8::1 >/dev/null 2>&1); then die 'IPv4 入站应拒绝 IPv6 导入地址'; fi
 main show --mode v4-v4 203.0.113.255 > "$test_dir/show-output"
 grep -Fq '@203.0.113.255:9446?' "$test_dir/show-output"
@@ -132,10 +150,14 @@ done
 if script --version 2>/dev/null | grep -Fq util-linux; then
     # Exercise the actual terminal menu. The package and OpenRC mocks stay in place.
     mkdir "$test_dir/batch"
-    printf 'a\n\n18443\n\n18444\n\n18445\n\n18446\n\n' |
+    printf 'a\n\n18443\n\n18444\n\n18445\n\n18446\n\n\n\n' |
         env test_dir="$test_dir/batch" script -qefc 'sh tests/anytls-alpine.sh --interactive' /dev/null > "$test_dir/batch-output"
-    [ "$(grep -c 'anytls://' "$test_dir/batch-output")" -eq 4 ]
+    [ "$(grep -c 'anytls://' "$test_dir/batch-output")" -eq 5 ]
     [ "$(cat "$test_dir/batch/bin/anytls.port")" = 18446 ]
+    [ "$(cat "$test_dir/batch/bin/anytls-v6-prefer6.port")" = 8447 ]
+    printf '5\n\n\n' | script -qefc 'sh tests/anytls-alpine.sh --interactive' /dev/null > "$test_dir/prefer6-output"
+    grep -Fq '[x] 5.' "$test_dir/prefer6-output"
+    grep -Fq '已跳过 IPv6 入站' "$test_dir/prefer6-output"
     cp "$BASE_CONFIG_DIR-v4-v4/config.json" "$test_dir/skip.json"
     cp "$BASE_CONFIG_DIR-v4-auto/config.json" "$test_dir/reinstall.json"
     cp "$BASE_CONFIG_DIR/config.json" "$test_dir/legacy.json"

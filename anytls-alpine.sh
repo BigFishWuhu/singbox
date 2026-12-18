@@ -1,18 +1,20 @@
 #!/bin/sh
 set -eu
 
-# Alpine/OpenRC AnyTLS server with selectable address families.
+# Alpine/Debian AnyTLS server with selectable address families.
 BASE_CONFIG_DIR="${ANYTLS_CONFIG_DIR:-/etc/anytls}"
-BASE_SERVICE_FILE="${ANYTLS_SERVICE_FILE:-/etc/init.d/anytls}"
+BASE_SERVICE_FILE="${ANYTLS_SERVICE_FILE:-}"
 BASE_LOG_FILE="${ANYTLS_LOG_FILE:-/var/log/anytls.log}"
 CONFIG_DIR="$BASE_CONFIG_DIR"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 SERVICE_FILE="$BASE_SERVICE_FILE"
 LOG_FILE="$BASE_LOG_FILE"
 SERVICE_NAME=anytls
-MODES='v4-v4 v4-auto v6-v4 v6-auto'
+MODES='v4-v4 v4-auto v6-v4 v6-auto v6-prefer6'
 SNI=amd.com
 BINARY_FILE="${ANYTLS_BINARY_FILE:-/usr/local/libexec/anytls/sing-box}"
+OS_FAMILY=
+INIT_FAMILY=
 
 info() { printf '[INFO] %s\n' "$*"; }
 die() { printf '[错误] %s\n' "$*" >&2; exit 1; }
@@ -20,7 +22,7 @@ require_root() { [ "$(id -u)" -eq 0 ] || die '请以 root 运行'; }
 
 usage() {
     cat <<'EOF'
-Alpine AnyTLS 节点脚本（sing-box >= 1.12，OpenRC）
+Alpine/Debian AnyTLS 节点脚本（sing-box >= 1.12）
 
 用法：
   sh anytls-alpine.sh install
@@ -31,13 +33,16 @@ Alpine AnyTLS 节点脚本（sing-box >= 1.12，OpenRC）
   sh anytls-alpine.sh restart [--mode 模式]
 
 直接运行或执行 install 打开多选菜单。端口范围 1-65535。
-系统要求 Alpine 稳定版 >= 3.19；3.19-3.22 自动下载官方独立二进制。
+支持 Alpine 稳定版 >= 3.19 和 Debian 13。
+Debian 13 需要 systemd，使用 sing-box 官方 APT 仓库。
+Alpine 3.19-3.22 自动下载官方独立二进制。
 旧系统使用固定版本的官方 musl 构建，经 raw.githubusercontent.com 下载并校验 SHA256。
-也可指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256 使用本地二进制。
+Alpine 也可指定 ANYTLS_LOCAL_BINARY 和 ANYTLS_BINARY_SHA256 使用本地二进制。
 v4-v4：IPv4 入站，IPv4 出站。
 v4-auto：IPv4 入站，双栈出站。
 v6-v4：IPv6 入站，IPv4 出站。
 v6-auto（默认）：IPv6 入站，双栈出站。
+v6-prefer6：IPv6 入站，双栈出站，TCP 优先 IPv6，失败或等待 300ms 后尝试 IPv4。
 IPv4 出站需要服务器已有可用的 IPv4 出口，例如公网 IPv4、NAT 或 WARP。
 SNI 固定 amd.com；使用自签证书，客户端须跳过证书校验。
 在主机防火墙和云安全组放行对应地址族的 TCP 入站。
@@ -81,16 +86,35 @@ validate_ipv4() {
         }'
 }
 
-require_alpine() {
-    [ -r /etc/alpine-release ] || die '仅支持 Alpine Linux/OpenRC'
-    alpine_version=$(cat /etc/alpine-release)
-    case "$alpine_version" in *[!0-9.]*) die '请使用 Alpine >= 3.19 的稳定版' ;; esac
-    alpine_major=${alpine_version%%.*}
-    alpine_rest=${alpine_version#*.}
-    alpine_minor=${alpine_rest%%.*}
-    [ "$alpine_major" -gt 3 ] || { [ "$alpine_major" -eq 3 ] && [ "$alpine_minor" -ge 19 ]; } ||
-        die '需要 Alpine 稳定版 >= 3.19'
-    command -v rc-service >/dev/null 2>&1 || die '需要 OpenRC（rc-service）'
+require_platform() {
+    if [ -r /etc/alpine-release ]; then
+        OS_FAMILY=alpine
+        INIT_FAMILY=openrc
+        alpine_version=$(cat /etc/alpine-release)
+        case "$alpine_version" in *[!0-9.]*) die '请使用 Alpine >= 3.19 的稳定版' ;; esac
+        alpine_major=${alpine_version%%.*}
+        alpine_rest=${alpine_version#*.}
+        alpine_minor=${alpine_rest%%.*}
+        [ "$alpine_major" -gt 3 ] || { [ "$alpine_major" -eq 3 ] && [ "$alpine_minor" -ge 19 ]; } ||
+            die '需要 Alpine 稳定版 >= 3.19'
+        command -v rc-service >/dev/null 2>&1 || die '需要 OpenRC（rc-service）'
+        [ -n "$BASE_SERVICE_FILE" ] || BASE_SERVICE_FILE=/etc/init.d/anytls
+        BINARY_FILE="${ANYTLS_BINARY_FILE:-/usr/local/libexec/anytls/sing-box}"
+        return
+    fi
+    [ -r /etc/os-release ] || die '仅支持 Alpine Linux 或 Debian 13'
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [ "${ID:-}" = debian ] && [ "${VERSION_ID:-}" = 13 ] ||
+        die '仅支持 Alpine >= 3.19 或 Debian 13'
+    OS_FAMILY=debian
+    INIT_FAMILY=systemd
+    command -v systemctl >/dev/null 2>&1 || die 'Debian 13 需要 systemd（systemctl）'
+    command -v apt-get >/dev/null 2>&1 || die 'Debian 13 需要 apt-get'
+    command -v systemd-sysusers >/dev/null 2>&1 && [ -d /run/systemd/system ] ||
+        die '请在使用 systemd 启动且包含 systemd-sysusers 的 Debian 13 上运行'
+    [ -n "$BASE_SERVICE_FILE" ] || BASE_SERVICE_FILE=/etc/systemd/system/anytls.service
+    BINARY_FILE="${ANYTLS_BINARY_FILE:-/usr/bin/sing-box}"
 }
 
 require_ipv6() {
@@ -98,8 +122,54 @@ require_ipv6() {
         die '系统未启用 IPv6，请先配置 IPv6 网络'
 }
 
+install_debian_packages() (
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates curl jq openssl iproute2
+    apt_work=$(mktemp -d)
+    trap 'rm -rf "$apt_work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    keyring=/etc/apt/keyrings/sagernet.asc
+    source_file=/etc/apt/sources.list.d/sagernet.sources
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 60 \
+        https://sing-box.app/gpg.key -o "$apt_work/sagernet.asc"
+    grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$apt_work/sagernet.asc" ||
+        die '下载的 SagerNet 公钥格式错误'
+    cat > "$apt_work/sagernet.sources" <<EOF
+Types: deb
+URIs: https://deb.sagernet.org/
+Suites: *
+Components: *
+Enabled: yes
+Signed-By: $keyring
+EOF
+    if [ -e "$source_file" ] && ! cmp -s "$apt_work/sagernet.sources" "$source_file"; then
+        die "已有不同的 APT 源配置，请检查 $source_file"
+    fi
+    install -d -m 0755 /etc/apt/keyrings
+    install -m 0644 "$apt_work/sagernet.asc" "$keyring"
+    install -m 0644 "$apt_work/sagernet.sources" "$source_file"
+    # Limit both package resolution and signature verification to SagerNet.
+    set -- -o "Dir::Etc::sourcelist=$source_file" -o Dir::Etc::sourceparts=-
+    apt-get "$@" update --error-on=any
+    apt-get "$@" install -y sing-box
+    pkg_version=$(dpkg-query -W -f='${Version}' sing-box)
+    dpkg --compare-versions "$pkg_version" ge 1.12.0 && [ -x "$BINARY_FILE" ] ||
+        die '需要 sing-box 官方软件包 >= 1.12.0'
+)
+
 install_packages() {
+    if [ "$OS_FAMILY" = debian ]; then
+        install_debian_packages
+        return
+    fi
     apk add --no-cache ca-certificates curl jq openssl iproute2
+    if [ -z "${ANYTLS_LOCAL_BINARY:-}" ] && { [ "$alpine_major" -gt 3 ] || [ "$alpine_minor" -ge 23 ]; }; then
+        community="https://dl-cdn.alpinelinux.org/alpine/v${alpine_major}.${alpine_minor}/community"
+        apk add --no-cache --repository "$community" 'sing-box>=1.12.0' ||
+            die '无法从 Alpine 官方软件源安装 sing-box >= 1.12'
+        return
+    fi
     if [ -z "${ANYTLS_LOCAL_BINARY:-}" ] && sing_box_path >/dev/null 2>&1; then
         current_version=$(sing_box version 2>/dev/null | awk 'NR == 1 {print $3}')
         case "$current_version" in
@@ -107,17 +177,16 @@ install_packages() {
             *) if [ "$(apk version -t "$current_version" 1.12.0)" != '<' ]; then return; fi ;;
         esac
     fi
-    if [ -n "${ANYTLS_LOCAL_BINARY:-}" ] || { [ "$alpine_major" -eq 3 ] && [ "$alpine_minor" -lt 23 ]; }; then
-        install_binary
-        return
-    fi
-    # Official Alpine mirrors support IPv6; no GitHub binary download is needed.
-    community="https://dl-cdn.alpinelinux.org/alpine/v${alpine_major}.${alpine_minor}/community"
-    apk add --no-cache --repository "$community" 'sing-box>=1.12.0' ||
-        die '无法安装 sing-box >= 1.12，请检查当前 Alpine 分支的软件源和网络'
+    install_binary
 }
 
 sing_box_path() {
+    if [ "$OS_FAMILY" = alpine ] && [ -z "${ANYTLS_LOCAL_BINARY:-}" ] &&
+        [ -x /usr/bin/sing-box ] && apk info -e sing-box >/dev/null 2>&1 &&
+        { [ "$alpine_major" -gt 3 ] || [ "$alpine_minor" -ge 23 ]; }; then
+        printf '%s\n' /usr/bin/sing-box
+        return
+    fi
     if [ -x "$BINARY_FILE" ]; then printf '%s\n' "$BINARY_FILE"; else command -v sing-box; fi
 }
 
@@ -193,6 +262,7 @@ install_binary() (
 )
 
 port_in_use() {
+    command -v ss >/dev/null 2>&1 || return 1
     ss -H -lnt | awk -v port="$1" '
         { n = split($4, a, ":"); if (a[n] == port) found = 1 }
         END { exit !found }'
@@ -236,10 +306,35 @@ write_config() {
             .dns = {servers:[{type:"local",tag:"system"}]}
             | .route.default_domain_resolver = {server:"system",strategy:"ipv4_only"}
             | .route.rules = [{ip_version:6,action:"reject"}]
+          elif $egress == "prefer_ipv6" then
+            .dns = {servers:[{type:"local",tag:"system"}]}
+            | .route.default_domain_resolver = {server:"system",strategy:"prefer_ipv6"}
+            | .outbounds[0].fallback_delay = "300ms"
           else . end'
 }
 
 write_service() {
+    if [ "$INIT_FAMILY" = systemd ]; then
+        cat > "$1" <<EOF
+[Unit]
+Description=AnyTLS server (sing-box)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=$(sing_box_path) check -c $CONFIG_FILE
+ExecStart=$(sing_box_path) run -c $CONFIG_FILE
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "$1"
+        return
+    fi
     cat > "$1" <<EOF
 #!/sbin/openrc-run
 name="AnyTLS"
@@ -265,13 +360,33 @@ EOF
     chmod 755 "$1"
 }
 
+node_service() {
+    if [ "$INIT_FAMILY" = systemd ]; then
+        case "$1" in
+            active) systemctl is-active --quiet "$SERVICE_NAME" ;;
+            status) systemctl --no-pager status "$SERVICE_NAME" ;;
+            refresh) systemctl daemon-reload ;;
+            *) systemctl "$1" "$SERVICE_NAME" ;;
+        esac
+    else
+        case "$1" in
+            active) rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+            enable) rc-update add "$SERVICE_NAME" default ;;
+            disable) rc-update del "$SERVICE_NAME" default ;;
+            refresh) rc-update -u ;;
+            *) rc-service "$SERVICE_NAME" "$1" ;;
+        esac
+    fi
+}
+
 mode_details() {
     case "$1" in
         v4-v4)   inbound_family=4; egress=ipv4; mode_label='IPv4 入站 + IPv4 出站'; default_port=8443 ;;
         v4-auto) inbound_family=4; egress=auto; mode_label='IPv4 入站 + 双栈出站'; default_port=8444 ;;
         v6-v4)   inbound_family=6; egress=ipv4; mode_label='IPv6 入站 + IPv4 出站'; default_port=8445 ;;
         v6-auto) inbound_family=6; egress=auto; mode_label='IPv6 入站 + 双栈出站'; default_port=8446 ;;
-        *) die '模式必须为 v4-v4、v4-auto、v6-v4 或 v6-auto' ;;
+        v6-prefer6) inbound_family=6; egress=prefer_ipv6; mode_label='IPv6 入站 + 双栈出站（IPv6 优先，自动回退 IPv4，适合纯 IPv6 + WARP）'; default_port=8447 ;;
+        *) die "可用模式为 $MODES" ;;
     esac
 }
 
@@ -283,9 +398,19 @@ installed_direct_mode() {
         | select((.outbounds | length) == 1 and .outbounds[0].type == "direct"
             and .route.final == .outbounds[0].tag)
         | (if (.inbounds[0].listen // "::" | contains(":")) then "v6" else "v4" end)
-          + (if .route.default_domain_resolver.strategy == "ipv4_only"
-             then "-v4" else "-auto" end)
+          + (if .route.default_domain_resolver.strategy == "ipv4_only" then "-v4"
+             elif .route.default_domain_resolver.strategy == "prefer_ipv6"
+                and (.route.rules // [] | length) == 0 then "-prefer6"
+             else "-auto" end)
     ' "$1/config.json" 2>/dev/null || true
+}
+
+service_path() {
+    if [ "$INIT_FAMILY" = systemd ]; then
+        printf '%s%s.service\n' "${BASE_SERVICE_FILE%.service}" "$1"
+    else
+        printf '%s%s\n' "$BASE_SERVICE_FILE" "$1"
+    fi
 }
 
 select_node() {
@@ -294,11 +419,11 @@ select_node() {
     if [ -n "$node_mode" ]; then
         mode_details "$node_mode"
         suffix="-$node_mode"
-        if [ -e "$BASE_CONFIG_DIR$suffix" ] || [ -e "$BASE_SERVICE_FILE$suffix" ]; then
+        if [ -e "$BASE_CONFIG_DIR$suffix" ] || [ -e "$(service_path "$suffix")" ]; then
             :
         elif [ "$(installed_direct_mode "$BASE_CONFIG_DIR")" = "$node_mode" ]; then
             suffix=
-        elif [ -f "$BASE_SERVICE_FILE-direct" ] &&
+        elif [ -f "$(service_path -direct)" ] &&
             [ "$(installed_direct_mode "$BASE_CONFIG_DIR-direct")" = "$node_mode" ]; then
             suffix=-direct
         elif [ "$node_mode" = v6-auto ] && [ ! -e "$BASE_CONFIG_DIR" ] && [ ! -e "$BASE_SERVICE_FILE" ]; then
@@ -307,10 +432,11 @@ select_node() {
     fi
     CONFIG_DIR="$BASE_CONFIG_DIR$suffix"
     CONFIG_FILE="$CONFIG_DIR/config.json"
-    SERVICE_FILE="$BASE_SERVICE_FILE$suffix"
+    SERVICE_FILE=$(service_path "$suffix")
     LOG_FILE="$BASE_LOG_FILE"
     if [ -n "$suffix" ]; then LOG_FILE="${BASE_LOG_FILE%.log}$suffix.log"; fi
     SERVICE_NAME="anytls$suffix"
+    if [ "$INIT_FAMILY" = systemd ]; then LOG_FILE="journalctl -u $SERVICE_NAME.service"; fi
 }
 
 node_exists() {
@@ -446,9 +572,9 @@ apply_node() (
         set +e
         restore_failed=no
         if [ "$result" -ne 0 ]; then
-            if [ "$start_attempted" = yes ]; then rc-service "$SERVICE_NAME" stop >/dev/null 2>&1; fi
+            if [ "$start_attempted" = yes ]; then node_service stop >/dev/null 2>&1; fi
             if [ "$deployed" = yes ]; then
-                if [ -z "$old_port" ]; then rc-update del "$SERVICE_NAME" default >/dev/null 2>&1; fi
+                if [ -z "$old_port" ]; then node_service disable; fi
                 rm -rf "$CONFIG_DIR"
                 rm -f "$SERVICE_FILE"
             fi
@@ -456,8 +582,11 @@ apply_node() (
                 mv "$work_dir/previous" "$CONFIG_DIR" || restore_failed=yes
                 cp -p "$work_dir/previous-service" "$SERVICE_FILE" || restore_failed=yes
             fi
+            if [ "$INIT_FAMILY" = systemd ] && [ "$deployed" = yes ]; then
+                node_service refresh || restore_failed=yes
+            fi
             if [ "$was_running" = yes ]; then
-                rc-service "$SERVICE_NAME" start || restore_failed=yes
+                node_service start || restore_failed=yes
             fi
             if [ "$restore_failed" = yes ]; then
                 printf '[错误] 恢复旧节点失败，备份保存在 %s\n' "$work_dir" >&2
@@ -499,9 +628,9 @@ apply_node() (
     sing_box check -c "$work_dir/check.json"
     write_service "$work_dir/new-service"
     if [ -n "$old_port" ]; then
-        if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then
+        if node_service active; then
             was_running=yes
-            rc-service "$SERVICE_NAME" stop
+            node_service stop
         fi
         ! port_in_use "$new_port" || die "TCP 端口仍被占用：$new_port"
         mv "$CONFIG_DIR" "$work_dir/previous"
@@ -511,13 +640,13 @@ apply_node() (
     mv -f "$work_dir/new-service" "$SERVICE_FILE"
     sing_box check -c "$CONFIG_FILE"
     # Older OpenRC needs its dependency cache built before the first service start.
-    rc-update -u
+    node_service refresh
     start_attempted=yes
-    rc-service "$SERVICE_NAME" start || die "启动失败，请查看 $LOG_FILE"
+    node_service start || die "启动失败，请查看 $LOG_FILE"
     sleep 1
-    rc-service "$SERVICE_NAME" status >/dev/null && port_in_use "$new_port" ||
+    node_service active && port_in_use "$new_port" ||
         die "服务未监听 TCP $new_port，请查看 $LOG_FILE"
-    rc-update add "$SERVICE_NAME" default
+    node_service enable
     info "安装完成，已设置开机自启。请在主机防火墙和云安全组放行 IPv$inbound_family TCP $new_port。"
     info "日志：$LOG_FILE；配置：$CONFIG_FILE"
     if [ -n "$public_host" ]; then
@@ -531,8 +660,10 @@ selection_menu() {
     selected=
     while :; do
         index=0
+        indices=
         for menu_mode in $MODES; do
             index=$((index + 1))
+            indices="$indices$index"
             select_node "$menu_mode"
             marker=' '
             case "$selected" in *"$index"*) marker=x ;; esac
@@ -549,14 +680,16 @@ selection_menu() {
         read -r choice || return 1
         case "$choice" in
             q|Q) return 1 ;;
-            a|A) selected=1234 ;;
+            a|A) selected=$indices ;;
             '') [ -n "$selected" ] && return 0 ;;
             *)
                 numbers=$(printf '%s' "$choice" | tr -d '[:space:],')
                 case "$numbers" in
-                    ''|*[!1-4]*) info '请输入 1 至 4 的编号、a 或 q。'; continue ;;
+                    ''|*[!$indices]*) info "请输入 1 至 $index 的编号、a 或 q。"; continue ;;
                 esac
-                for index in 1 2 3 4; do
+                index=0
+                for menu_mode in $MODES; do
+                    index=$((index + 1))
                     case "$numbers" in *"$index"*) ;; *) continue ;; esac
                     case "$selected" in
                         *"$index"*) selected=$(printf '%s' "$selected" | tr -d "$index") ;;
@@ -572,7 +705,7 @@ install_node() (
     chosen_mode=$1
     shift
     require_root
-    require_alpine
+    require_platform
     if [ -z "$chosen_mode" ] && [ "$#" -eq 0 ]; then
         [ -t 0 ] || die '多选菜单需要终端；也可以用 install --mode 模式 端口'
         selection_menu || exit 0
@@ -637,12 +770,12 @@ set_port() (
     jq --argjson port "$new_port" '.inbounds[0].listen_port = $port' "$CONFIG_FILE" > "$work_dir/config.json"
     sing_box check -c "$work_dir/config.json"
     mv "$work_dir/config.json" "$CONFIG_FILE"
-    if rc-service "$SERVICE_NAME" restart && sleep 1 && rc-service "$SERVICE_NAME" status >/dev/null; then
+    if node_service restart && sleep 1 && node_service active && port_in_use "$new_port"; then
         info "端口已改为 $new_port，请更新主机防火墙和云安全组的 IPv$(config_family) TCP 规则。"
         show_node
     else
         cp -p "$work_dir/previous.json" "$CONFIG_FILE"
-        rc-service "$SERVICE_NAME" restart >/dev/null 2>&1 || true
+        node_service restart >/dev/null 2>&1 || true
         die "重启失败，已恢复旧配置；请查看 $LOG_FILE"
     fi
 )
@@ -663,6 +796,7 @@ main() {
         install) install_node "$requested_mode" "$@" ;;
         show|set-port|status|restart)
             require_root
+            require_platform
             select_node "$requested_mode"
             if [ -z "$requested_mode" ] && ! node_exists; then
                 found_mode=
@@ -677,7 +811,9 @@ main() {
             case "$action" in
                 show) [ "$#" -le 1 ] || die '用法：show [--mode 模式] [公网IP]'; show_node "$@" ;;
                 set-port) [ "$#" -eq 1 ] || die '用法：set-port [--mode 模式] <端口>'; set_port "$1" ;;
-                status|restart) [ "$#" -eq 0 ] || die '请使用 --mode 指定模式'; require_installed; rc-service "$SERVICE_NAME" "$action" ;;
+                status|restart) [ "$#" -eq 0 ] || die '请使用 --mode 指定模式'
+                    require_installed
+                    node_service "$action" ;;
             esac
             ;;
         -h|--help|help) usage ;;
